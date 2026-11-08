@@ -41,7 +41,7 @@ public final class Config {
 
     public static final String[] GAME_PACKAGES = {
         "com.tencent.ig",                       // PUBG Mobile (global)
-        "com.pubg.krmobile",                    // PUBG Mobile KR
+        "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",                    // PUBG Mobile KR
         "com.rekoo.pubgm",                      // PUBG Mobile VN
         "com.tencent.tmgp.pubgmhd",             // Peacekeeper Elite (CN)
         "com.tencent.rmcn",                     // Delta Force / rmcn
