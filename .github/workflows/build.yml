@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags:     [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew || true
+
+      - name: Build Xposed APK
+        run: ./gradlew :xposed-module:assembleRelease --no-daemon
+
+      - name: Package KernelSU module zip
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          OUTDIR="dist/module"
+          rm -rf dist
+          mkdir -p "$OUTDIR"
+
+          cp -r ksu-module/. "$OUTDIR/"
+          cp xposed-module/build/outputs/apk/release/xposed-module-release-unsigned.apk \
+             "$OUTDIR/xposed-module.apk"
+
+          cd "$OUTDIR"
+          zip -r "../HuntMemoryHide-${VERSION}.zip" .
+          cd -
+
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HuntMemoryHide-module
+          path: dist/*.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

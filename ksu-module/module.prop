@@ -1,0 +1,7 @@
+id=HuntMemoryHide
+name=HuntMemory Hide
+version=v1.4.0
+versionCode=140
+author=you
+description=Hides HuntMemory overlay window and Lua canvas from all userspace overlay-detection vectors (dumpsys window, FLAG_WINDOW_IS_OBSCURED, HIDE_OVERLAY_WINDOWS, ghost-window enumeration paths). System_server scope only. Verified against Android 11-16 AOSP. Requires LSPosed-KSU or JingMatrix Vector.
+updateJson=https://raw.githubusercontent.com/YOUR_USER/HuntMemoryHide/main/update.json

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Scope is intentionally system_server only.
+      The module never injects into game processes.
+    -->
+    <string-array name="xposedscope">
+        <item>android</item>
+    </string-array>
+</resources>
