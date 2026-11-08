@@ -53,6 +53,7 @@ public final class SystemServerHooks {
         gatedSingleWindowLookups(lp);
         gatedBinderListGetters(lp);
         gatedForAllWindows(lp);
+        gatedInputDeviceFilter(lp);
 
         // One-way state queries, safe regardless of caller
         taskSnapshotFilter(lp);
@@ -508,6 +509,100 @@ public final class SystemServerHooks {
             } catch (Throwable ignore) {}
         }
         return false;
+    }
+
+    // ==================================================================
+    // Input device enumeration filter (UID-gated).
+    //
+    // v1.7.2 (current): CONSISTENT-NULL hide.
+    //   - Y700 Gen 3 native hardware occupies ids -1..8. Anything above
+    //     is a plugged-in peripheral (keyboard/mouse) or a mapper's UHID
+    //     device. User wants them completely invisible to ACE.
+    //   - getInputDeviceIds() → filtered to ids ≤ MAX
+    //   - getInputDevice(id > MAX) → null, ALWAYS
+    //   - No gap: sequential queries 9, 10, 11, ... all return null
+    //     consistently. ACE's view of the world ends cleanly at id=MAX.
+    //
+    // Known residual (Vector B): MotionEvent.getDeviceId() returned to the
+    // app still carries the real mapper device id. If ACE reads that id
+    // off an incoming event and queries getInputDevice(id), it gets null
+    // → mismatch leak. Closing this requires rewriting the deviceId at
+    // dispatch time, which is native C++ (NativeInputManagerService) or
+    // kernel-level (KPM). Not fixable from android-scope Xposed alone.
+    //
+    // History:
+    //   v1.7.0: null for id > MAX (this code again)
+    //   v1.7.1: clone touchscreen for id > MAX — reverted: created
+    //           phantom touchscreens on legit hardware slots and showed
+    //           a gap + resolvable high ID pattern.
+    // ==================================================================
+
+    private static void gatedInputDeviceFilter(LoadPackageParam lp) {
+        try {
+            Class<?> ims = XposedHelpers.findClassIfExists(
+                "com.android.server.input.InputManagerService", lp.classLoader);
+            if (ims == null) {
+                XposedBridge.log("[HMH] InputManagerService class not found");
+                return;
+            }
+
+            final int MAX = Config.INPUT_DEVICE_MAX_VISIBLE_ID;
+            int hooked = 0;
+
+            for (Method m : ims.getDeclaredMethods()) {
+                String name = m.getName();
+
+                // getInputDeviceIds() → filter int[] above MAX.
+                if ("getInputDeviceIds".equals(name) && m.getParameterCount() == 0) {
+                    try {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override protected void afterHookedMethod(MethodHookParam p) {
+                                if (!isAceCalling()) return;
+                                Object r = p.getResult();
+                                if (!(r instanceof int[])) return;
+                                int[] orig = (int[]) r;
+                                int keep = 0;
+                                for (int id : orig) if (id <= MAX) keep++;
+                                if (keep == orig.length) return;
+                                int[] out = new int[keep];
+                                int j = 0;
+                                for (int id : orig) if (id <= MAX) out[j++] = id;
+                                p.setResult(out);
+                            }
+                        });
+                        hooked++;
+                    } catch (Throwable t) {
+                        XposedBridge.log("[HMH] hook IMS.getInputDeviceIds failed: " + t);
+                    }
+                    continue;
+                }
+
+                // getInputDevice(int) → null for every id > MAX, consistently.
+                if ("getInputDevice".equals(name)
+                        && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == int.class) {
+                    try {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                                if (!isAceCalling()) return;
+                                Object a0 = p.args[0];
+                                if (!(a0 instanceof Integer)) return;
+                                int id = (Integer) a0;
+                                if (id > MAX) p.setResult(null);
+                            }
+                        });
+                        hooked++;
+                    } catch (Throwable t) {
+                        XposedBridge.log("[HMH] hook IMS.getInputDevice(int) failed: " + t);
+                    }
+                }
+            }
+
+            XposedBridge.log("[HMH] gatedInputDeviceFilter installed (max_id=" + MAX +
+                ", hooked=" + hooked + ")");
+        } catch (Throwable t) {
+            XposedBridge.log("[HMH] gatedInputDeviceFilter failed: " + t);
+        }
     }
 
     private static void safeHookAll(LoadPackageParam lp, String className,
