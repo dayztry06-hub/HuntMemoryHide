@@ -41,7 +41,7 @@ public final class Config {
 
     public static final String[] GAME_PACKAGES = {
         "com.tencent.ig",                       // PUBG Mobile (global)
-        "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",                    // PUBG Mobile KR
+        "com.pubg.krmobile",                    // PUBG Mobile KR
         "com.rekoo.pubgm",                      // PUBG Mobile VN
         "com.tencent.tmgp.pubgmhd",             // Peacekeeper Elite (CN)
         "com.tencent.rmcn",                     // Delta Force / rmcn
@@ -61,6 +61,16 @@ public final class Config {
     public static final int FLAG_WINDOW_IS_PARTIALLY_OBSCURED = 0x2;
     public static final int PRIVATE_FLAG_TRUSTED_OVERLAY      = 0x20000000;
     public static final int FLAG_SECURE                       = 0x2000;
+
+    // ==================================================================
+    // Input device enumeration cap — hides /dev/input/eventX nodes above
+    // this ID from ACE queries. Legit hardware on Legion Y700 Gen 3
+    // occupies IDs -1..8 (keys, haptic, pwr, touchscreen, pen, headset).
+    // Anything higher (20..27 on this device) is secondary hardware OR
+    // mapper-injected UHID devices. UID-gated, so Settings / Connected
+    // Devices / SystemUI still see everything.
+    // ==================================================================
+    public static final int INPUT_DEVICE_MAX_VISIBLE_ID = 8;
 
     public static final boolean RETURN_SAFE_DUMMY_FOR_LOOKUPS = false;
 
