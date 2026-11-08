@@ -70,7 +70,7 @@ public final class Config {
     // mapper-injected UHID devices. UID-gated, so Settings / Connected
     // Devices / SystemUI still see everything.
     // ==================================================================
-    public static final int INPUT_DEVICE_MAX_VISIBLE_ID = 8;
+    public static final int INPUT_DEVICE_MAX_VISIBLE_ID = 9;
 
     public static final boolean RETURN_SAFE_DUMMY_FOR_LOOKUPS = false;
 
