@@ -32,29 +32,41 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Xposed APK
+      - name: Build HuntMemoryHide Xposed APK
         run: gradle :xposed-module:assembleRelease --no-daemon --stacktrace
 
-      - name: Publish signed APK as release artifact
+      - name: Build OverlayCanary test APK
+        run: gradle :windowspy-module:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect signed APKs as release artifacts
         run: |
           set -e
           VERSION="${GITHUB_REF_NAME:-dev}"
           mkdir -p dist
 
           echo "=== APKs produced by build ==="
-          find xposed-module/build/outputs -name "*.apk" -ls || true
+          find . -path ./dist -prune -o -name "*.apk" -print -ls || true
 
-          APK=$(find xposed-module/build/outputs -name "*.apk" | head -1)
-          if [ -z "$APK" ]; then
-            echo "ERROR: No APK found"
+          XPOSED_APK=$(find xposed-module/build/outputs -name "*.apk" | head -1)
+          if [ -z "$XPOSED_APK" ]; then
+            echo "ERROR: No HuntMemoryHide APK found"
             exit 1
           fi
-          cp "$APK" "dist/HuntMemoryHide-${VERSION}.apk"
+          cp "$XPOSED_APK" "dist/HuntMemoryHide-${VERSION}.apk"
+
+          CANARY_APK=$(find windowspy-module/build/outputs -name "*.apk" | head -1)
+          if [ -z "$CANARY_APK" ]; then
+            echo "ERROR: No OverlayCanary APK found"
+            exit 1
+          fi
+          cp "$CANARY_APK" "dist/OverlayCanary-${VERSION}.apk"
+
+          echo "=== dist ==="
           ls -la dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HuntMemoryHide-apk
+          name: HuntMemoryHide-apks
           path: dist/*.apk
 
       - name: Release

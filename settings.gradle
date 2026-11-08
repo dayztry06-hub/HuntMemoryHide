@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "HuntMemoryHide"
 include ':xposed-module'
+include ':windowspy-module'

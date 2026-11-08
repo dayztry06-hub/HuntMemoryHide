@@ -3,8 +3,8 @@ package com.yervant.huntmemoryhide;
 /**
  * HuntMemoryHide configuration.
  *
- * Edit HIDE_PACKAGES, HIDE_WINDOW_NAMES, and GAME_PACKAGES to match your setup.
- * Rebuild (push to GitHub → CI builds → download .apk → install) after edits.
+ * Edit HIDE_PACKAGES and GAME_PACKAGES to match your setup. Rebuild
+ * (push to GitHub → CI builds → download .apk → install) after edits.
  */
 public final class Config {
 
@@ -12,6 +12,10 @@ public final class Config {
 
     // ==================================================================
     // Our hidden packages — the apps we're protecting
+    //   Keep this to the REAL installed package names only, not
+    //   speculative aliases. Substring matching in filters means any
+    //   dump line that mentions these packages (activity records,
+    //   window titles, task entries) will already be filtered.
     // ==================================================================
 
     public static final String[] HIDE_PACKAGES = {
@@ -19,12 +23,20 @@ public final class Config {
         "com.gtm.vpointer",
     };
 
+    // Window-title fragments that identify our overlays even on lines
+    // that happen not to carry the package name. Add to this list from
+    // real `dumpsys window windows` output you've seen; leave empty if
+    // the package name already appears in every dump line that matters.
     public static final String[] HIDE_WINDOW_NAMES = {
-
     };
 
     // ==================================================================
-    // Game packages — only filter when these are the Binder caller
+    // Game / ACE packages — our hooks only fire when the Binder caller
+    // belongs to one of these UIDs. Normal system queries, your own
+    // launcher, Settings, HMA-OSS, etc. all see the full truth.
+    //
+    // Add com.dayztry.windowspy here so OverlayCanary (the test APK)
+    // sees exactly what a game-side ACE query would see.
     // ==================================================================
 
     public static final String[] GAME_PACKAGES = {
@@ -32,16 +44,17 @@ public final class Config {
         "com.pubg.krmobile",                    // PUBG Mobile KR
         "com.rekoo.pubgm",                      // PUBG Mobile VN
         "com.tencent.tmgp.pubgmhd",             // Peacekeeper Elite (CN)
-        "com.tencent.rmcn",                     // Rust CN
+        "com.tencent.rmcn",                     // Delta Force / rmcn
         "com.proximabeta.mf.uamo",              // Arena Breakout
         "com.garena.game.kgtw",                 // Honor of Kings TW
         "com.riotgames.league.wildrifttw",      // Wild Rift TW
         "com.activision.callofduty.shooter",    // CoDM
         "com.mobile.legends",                   // MLBB
+        "com.dayztry.windowspy",                // OverlayCanary test APK
     };
 
     // ==================================================================
-    // Internal
+    // Internal constants
     // ==================================================================
 
     public static final int FLAG_WINDOW_IS_OBSCURED           = 0x1;
