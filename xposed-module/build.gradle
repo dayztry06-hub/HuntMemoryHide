@@ -10,10 +10,14 @@ android {
         applicationId "com.yervant.huntmemoryhide"
         minSdk 28
         targetSdk 36
-        versionCode 6
-        versionName "1.4.0"
+        versionCode 8
+        versionName "1.6.0"
     }
 
+    // AGP auto-generates a debug keystore. Reusing it for release means the
+    // APK ships with a valid v2/v3 signature (Android 11+ installs require
+    // this). For a "real" release key, replace signingConfigs.debug with
+    // your own signingConfig.
     buildTypes {
         release {
             minifyEnabled false

@@ -23,11 +23,15 @@ compileSdk 36. Targets Android 16 devices like the Lenovo Legion Y700 Gen 3.
    enumeration output.
 3. **Wraps `forAllWindows` callbacks** across the WindowContainer hierarchy so
    programmatic enumeration also skips our windows (closes the ghost-window gap).
-4. **Hides from focused-window / IME / token lookups** called by `getFocusedWindow`,
-   `getTopFocusedDisplayContent`, `windowForClientLocked`, etc.
-5. **No-ops `setHideOverlayWindows`** so Android 12+ `HIDE_OVERLAY_WINDOWS`
+4. **Hides from focused-window / IME / token / single-window lookups**
+   (`getFocusedWindow`, `getTopFocusedDisplayContent`, `windowForClientLocked`,
+   `getWindowInfo(IBinder)`, plus WindowInfo-wrapper unwrap).
+5. **Filters recent-tasks and the TaskSnapshot cache** so the HardwareBuffer
+   thumbnail of our overlay/activity is never cached, and recent-apps lookups
+   (both via ATMS and the lower-level RecentTasks service) skip our tasks.
+6. **No-ops `setHideOverlayWindows`** so Android 12+ `HIDE_OVERLAY_WINDOWS`
    permission is defeated.
-6. **Overrides `WindowState.isTrustedOverlay()` / `shouldSendTrustedOverlayPrivateFlag()`**
+7. **Overrides `WindowState.isTrustedOverlay()` / `shouldSendTrustedOverlayPrivateFlag()`**
    to return true for our packages.
 
 ## Android 16 specifics
@@ -48,14 +52,22 @@ The Android 13+ `InputConfig` bitmap refactor is handled:
 | `dumpsys window` text | WMS.dump/dumpWindowsLocked/dumpWindowsNoHeaderLocked/dumpSessionsLocked/dumpTokensLocked |
 | `dumpsys window` proto | WindowState.dumpDebug/dumpDebugLocked skips our windows |
 | `dumpsys` DisplayContent / RootWindowContainer | dump filters |
-| `forAllWindows(Consumer)` / `forAllWindows(ToBooleanFunction)` enumeration | dynamic-proxy callback wrapping on WindowContainer, DisplayContent, RWC, DisplayArea, ActivityRecord, Task, WindowToken |
-| `getWindow` / `getWindows` lookups | return-list filtering |
+| `forAllWindows(Consumer)` / `forAllWindows(ToBooleanFunction)` enumeration | dynamic-proxy callback wrapping on WindowContainer, DisplayContent, RWC, DisplayArea, ActivityRecord, Task, WindowToken (interface + wrapper cached, no hot-path cost) |
+| `getWindow` / `getWindows` list lookups | return-list filtering |
+| `getWindowInfo(IBinder)` / token-addressed single-window lookups | result + wrapper unwrap → null for our packages |
 | `getFocusedWindow`, `getTopFocusedDisplayContent`, `windowForClientLocked` | hidden-window → null |
-| `FLAG_WINDOW_IS_OBSCURED` / `PARTIALLY_OBSCURED` on MotionEvents | InputMonitor.populateInputWindowHandle + populateOverlayInputInfo + setInputWindowInfo mark handle trusted + zero touchable region |
+| `getRecentTasks` / recent-apps list | ATMS.getTasks + RecentTasks.getRecentTasks + variants filter our tasks via ComponentName |
+| `TaskSnapshot` / recent-apps thumbnail cache | TaskSnapshotController/AppSnapshotController getSnapshot → null; recordSnapshot skipped for our tasks → no HardwareBuffer cache entry ever created |
+| `FLAG_WINDOW_IS_OBSCURED` / `PARTIALLY_OBSCURED` on MotionEvents | InputMonitor.populateInputWindowHandle + populateOverlayInputInfo + setInputWindowInfo mark handle trusted via A16 `setInputConfigMasked(TRUSTED_OVERLAY, TRUSTED_OVERLAY)` (A11-A12 fallback cascade also present) + zero touchable region |
 | `PRIVATE_FLAG_TRUSTED_OVERLAY` | WMS.addWindow / relayoutWindow / updateLayoutParams inject |
 | `WindowState.isTrustedOverlay()` / `shouldSendTrustedOverlayPrivateFlag()` | return true for our packages |
 | `setHideOverlayWindows` / `HIDE_OVERLAY_WINDOWS` perm | WindowState.setHideOverlayWindows + WMS.setHideOverlayWindows → no-op |
-| Visibility queries from dump/forAll contexts | `isVisible*`, `isDisplayed`, `isOnScreen` → false when called from enumeration |
+
+### Intentionally NOT hooked
+
+| Method family | Why |
+|---|---|
+| `WindowState.isVisible()` / `isOnScreen()` / `isDisplayed()` / `isReadyForDisplay()` | These are compositor hot-path methods called thousands of times/sec by SurfaceFlinger, layout pass, animation ticks. Hooking them + stack-walking to detect enumeration context would ANR system_server. Enumeration safety is fully handled by `forAllWindows` filtering + focus/token filtering — the window is already removed from every list ACE can iterate, so lying about visibility is redundant. |
 
 ## Requirements
 

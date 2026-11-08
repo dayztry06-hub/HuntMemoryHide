@@ -17,43 +17,49 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew || true
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0 platform-tools'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Build Xposed APK
-        run: ./gradlew :xposed-module:assembleRelease --no-daemon
+        run: gradle :xposed-module:assembleRelease --no-daemon --stacktrace
 
-      - name: Package KernelSU module zip
+      - name: Publish signed APK as release artifact
         run: |
           set -e
           VERSION="${GITHUB_REF_NAME:-dev}"
-          OUTDIR="dist/module"
-          rm -rf dist
-          mkdir -p "$OUTDIR"
+          mkdir -p dist
 
-          cp -r ksu-module/. "$OUTDIR/"
-          cp xposed-module/build/outputs/apk/release/xposed-module-release-unsigned.apk \
-             "$OUTDIR/xposed-module.apk"
+          echo "=== APKs produced by build ==="
+          find xposed-module/build/outputs -name "*.apk" -ls || true
 
-          cd "$OUTDIR"
-          zip -r "../HuntMemoryHide-${VERSION}.zip" .
-          cd -
-
+          APK=$(find xposed-module/build/outputs -name "*.apk" | head -1)
+          if [ -z "$APK" ]; then
+            echo "ERROR: No APK found"
+            exit 1
+          fi
+          cp "$APK" "dist/HuntMemoryHide-${VERSION}.apk"
           ls -la dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HuntMemoryHide-module
-          path: dist/*.zip
+          name: HuntMemoryHide-apk
+          path: dist/*.apk
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: dist/*.apk
           generate_release_notes: true

@@ -8,174 +8,147 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Overlay-visibility hooks for system_server.
+ * v1.6.0: UID-gated overlay hiding.
  *
- * Verified against Android 11-16 (Baklava) AOSP sources (android-latest-release).
+ * Core principle: NEVER modify LayoutParams or lie to system_server itself.
+ * Only lie to queries whose Binder caller is a target game UID.
  *
- * Scope: overlay / input-dispatch surface only. Package enumeration is handled
- * by the user's separate app-hiding module (HMA-OSS). This module closes
- * every window-enumeration path reachable from userspace to prevent the
- * "ghost window" artifact when the owning package is hidden.
+ *   - Our apps' own queries → real data → app works normally
+ *   - SystemUI / Launcher / ActivityManager queries → real data → no breakage
+ *   - Game (ACE) queries → filtered data → overlay is invisible
+ *
+ * Unconditional safe hooks:
+ *   - WindowState.isTrustedOverlay() → true for our packages
+ *   - InputMonitor native handle TRUST flag (no region tamper)
+ *   - setHideOverlayWindows() no-op
+ *   - TaskSnapshot/RecentTasks filter (one-way queries)
+ *   - Dump filtering (output-only)
+ *
+ * NEVER modifies LayoutParams.privateFlags → apps keep SYSTEM_ALERT_WINDOW
+ * permission and draw normally.
  */
 public final class SystemServerHooks {
 
-    // Android 13+ InputConfig flag — bit 8 = TRUSTED_OVERLAY.
-    // Defined in android.os.InputConfig (frameworks/native/libs/input/android/os/InputConfig.aidl).
     private static final int INPUT_CONFIG_TRUSTED_OVERLAY = 1 << 8;  // 0x100
 
     public static void install(LoadPackageParam lp) {
-        // ---- Core overlay-trust injection (A11-A16) ----
-        wmsAddWindow(lp);
-        wmsRelayoutWindow(lp);
-        wmsUpdateLayoutParams(lp);
-
-        // ---- Trust override at WindowState + input-dispatch level ----
+        // Unconditional, safe
         windowStateTrustedOverlayOverride(lp);
-        inputMonitorMarkTrusted(lp);                  // A11-A16 compatible
+        inputMonitorMarkTrustedNoRegionTamper(lp);
+        wmsHideOverlayNoop(lp);
 
-        // ---- Exhaustive dumpsys window filtering ----
+        // Dump filtering (output-only, safe regardless of caller)
         wmsDumpText(lp);
         wmsDumpProto(lp);
         displayContentDump(lp);
         rootWindowContainerDump(lp);
         windowStateDump(lp);
 
-        // ---- Window-enumeration callback filtering (forAllWindows) ----
-        //  Note: WindowState.isVisible() / isOnScreen() / isReadyForDisplay() are
-        //  compositor hot-path methods. Hooking them + walking the stack trace
-        //  would ANR system_server. Enumeration safety is handled by
-        //  windowContainerForAllWindows + focusedWindowFilter instead.
-        windowContainerForAllWindows(lp);
+        // UID-gated: only filter when caller is a game package (ACE)
+        gatedFocusedWindowFilter(lp);
+        gatedSingleWindowLookups(lp);
+        gatedBinderListGetters(lp);
+        gatedForAllWindows(lp);
 
-        // ---- Focused / IME / token lookups ----
-        focusedWindowFilter(lp);
-        tokenLookupFilter(lp);
-        singleWindowLookups(lp);                      // token/hash-addressed single-window getters
-
-        // ---- Binder-serialized list getters (defense against native Binder bypass) ----
-        binderListGetters(lp);
-
-        // ---- Recent-apps task snapshots (thumbnail cache) ----
+        // One-way state queries, safe regardless of caller
         taskSnapshotFilter(lp);
-
-        // ---- Recent tasks list (bypasses ATMS in some callers) ----
         recentTasksFilter(lp);
-
-        // ---- HIDE_OVERLAY_WINDOWS (A12+) ----
-        wmsHideOverlayNoop(lp);
     }
 
     // ==================================================================
-    // 1. TRUSTED_OVERLAY private-flag injection on addWindow / relayout / update
+    // UID gating infrastructure
     // ==================================================================
 
-    private static void wmsAddWindow(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{"addWindow"},
-            new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (!isOurSessionCaller(p)) return;
-                    injectTrustedFlagIntoLayoutParams(p.args);
-                }
-            });
-    }
+    private static final ConcurrentHashMap<Integer, Boolean> IS_GAME_UID =
+        new ConcurrentHashMap<>();
+    private static volatile Object sIPackageManager;
 
-    private static void wmsRelayoutWindow(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{"relayoutWindow"},
-            new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    injectTrustedFlagIntoLayoutParams(p.args);
-                }
-            });
-    }
-
-    private static void wmsUpdateLayoutParams(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{"updateLayoutParams", "updateLayoutParamsLocked"},
-            new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    injectTrustedFlagIntoLayoutParams(p.args);
-                }
-            });
-    }
-
-    private static boolean isOurSessionCaller(XC_MethodHook.MethodHookParam p) {
+    /** True ONLY if the current Binder caller belongs to one of our target game packages. */
+    static boolean isAceCalling() {
         try {
-            Object session = p.args[0];
-            String caller = (String) XposedHelpers.getObjectField(session, "mPackageName");
-            return Config.isHidden(caller);
-        } catch (Throwable ignore) { return false; }
+            int uid = android.os.Binder.getCallingUid();
+            if (uid < 10000) return false;                       // system UIDs
+            if (uid == android.os.Process.myUid()) return false; // ourselves
+            Boolean cached = IS_GAME_UID.get(uid);
+            if (cached != null) return cached;
+            boolean result = computeIsGameUid(uid);
+            IS_GAME_UID.put(uid, result);
+            return result;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
-    private static void injectTrustedFlagIntoLayoutParams(Object[] args) {
-        if (args == null) return;
-        for (Object a : args) {
-            if (a == null) continue;
-            String n = a.getClass().getName();
-            if (!n.endsWith("WindowManager$LayoutParams")) continue;
-            try {
-                String pkg = null;
-                try { pkg = (String) XposedHelpers.getObjectField(a, "packageName"); }
-                catch (Throwable ignore) {}
-                if (pkg != null && !Config.isHidden(pkg)) continue;
+    private static boolean computeIsGameUid(int uid) {
+        try {
+            Object pm = getIPackageManager();
+            if (pm == null) return false;
+            String[] packages = (String[]) XposedHelpers.callMethod(
+                pm, "getPackagesForUid", uid);
+            if (packages == null) return false;
+            for (String pkg : packages) {
+                if (Config.isGamePackage(pkg)) return true;
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
 
-                Field pf = a.getClass().getDeclaredField("privateFlags");
-                pf.setAccessible(true);
-                pf.setInt(a, pf.getInt(a) | Config.PRIVATE_FLAG_TRUSTED_OVERLAY);
-            } catch (Throwable ignore) {}
+    private static Object getIPackageManager() {
+        if (sIPackageManager != null) return sIPackageManager;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            Object binder = XposedHelpers.callStaticMethod(
+                smClass, "getService", "package");
+            if (binder == null) return null;
+            Class<?> ipmStub = Class.forName("android.content.pm.IPackageManager$Stub");
+            sIPackageManager = XposedHelpers.callStaticMethod(
+                ipmStub, "asInterface", binder);
+            return sIPackageManager;
+        } catch (Throwable t) {
+            XposedBridge.log("[HMH] getIPackageManager failed: " + t);
+            return null;
         }
     }
 
     // ==================================================================
-    // 2. WindowState.isTrustedOverlay override (A11-A16)
+    // UNCONDITIONAL SAFE HOOKS (no side effects on app flow)
     // ==================================================================
 
+    /** Returns true from isTrustedOverlay() for our windows. Safe — just a return value. */
     private static void windowStateTrustedOverlayOverride(LoadPackageParam lp) {
         safeHookAll(lp, "com.android.server.wm.WindowState",
             new String[]{
                 "isTrustedOverlay",
                 "isWindowTrustedOverlay",
-                "shouldSendTrustedOverlayPrivateFlag",   // A14+
+                "shouldSendTrustedOverlayPrivateFlag",
             },
             new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (Boolean.TRUE.equals(p.getResult())) return;
-                    if (isHiddenWindow(p.thisObject)) p.setResult(Boolean.TRUE);
+                    try {
+                        Object attrs = XposedHelpers.getObjectField(p.thisObject, "mAttrs");
+                        String pkg = (String) XposedHelpers.getObjectField(attrs, "packageName");
+                        if (Config.isHidden(pkg)) p.setResult(Boolean.TRUE);
+                    } catch (Throwable ignore) {}
                 }
             });
     }
 
-    // ==================================================================
-    // 3. InputMonitor — mark the native input handle as a trusted overlay
-    //
-    //    Android 11-13:  InputWindowHandle (raw) — has boolean trustedOverlay field
-    //    Android 13+:    InputWindowHandle — int inputConfig bitmap (TRUSTED_OVERLAY = 0x100)
-    //    Android 14+:    InputMonitor.populateInputWindowHandle takes InputWindowHandleWrapper
-    //                     instead of raw InputWindowHandle — call wrapper methods
-    //    Android 16:     InputWindowHandleWrapper.setInputConfigMasked(mask, value) is the
-    //                     primary setter. setTrustedOverlay(Transaction, SurfaceControl, bool)
-    //                     also works but needs the transaction/surface we don't have cleanly.
-    //
-    //    Strategy: try every known marking path. Any one that lands succeeds.
-    // ==================================================================
-
-    private static void inputMonitorMarkTrusted(LoadPackageParam lp) {
+    /** Marks our window's native input handle trusted via setInputConfigMasked.
+     *  Does NOT touch touchableRegion — overlay still receives touches. */
+    private static void inputMonitorMarkTrustedNoRegionTamper(LoadPackageParam lp) {
         String[] classes = {
             "com.android.server.wm.InputMonitor",
             "com.android.server.wm.DisplayContent$InputMonitor",
-            "com.android.server.wm.InputMonitor$UpdateInputForAllWindowsConsumer",
         };
         String[] methods = {
             "populateInputWindowHandle",
             "populateOverlayInputInfo",
             "setInputWindowInfo",
-            "setInputWindowInfoIfNeeded",
-            "accept",   // UpdateInputForAllWindowsConsumer.accept(WindowState)
         };
         for (String c : classes) {
             safeHookAll(lp, c, methods, new XC_MethodHook() {
@@ -187,73 +160,42 @@ public final class SystemServerHooks {
                             if (a == null) continue;
                             String n = a.getClass().getName();
                             if (n.endsWith("InputWindowHandleWrapper")
-                             || n.endsWith("InputWindowHandle")) {
-                                handle = a;
-                            } else if (n.endsWith("WindowState")
-                                    || n.endsWith("WindowManager$LayoutParams")) {
-                                wsOrAttrs = a;
-                            }
+                             || n.endsWith("InputWindowHandle")) handle = a;
+                            else if (n.endsWith("WindowState")
+                                  || n.endsWith("WindowManager$LayoutParams")) wsOrAttrs = a;
                         }
                     }
-
-                    // If handle not in args, try getting it from the WindowState's mInputWindowHandle
-                    if (handle == null && wsOrAttrs != null
-                        && wsOrAttrs.getClass().getName().endsWith("WindowState")) {
-                        try {
-                            handle = XposedHelpers.getObjectField(wsOrAttrs, "mInputWindowHandle");
-                        } catch (Throwable ignore) {}
-                    }
                     if (handle == null) return;
-
-                    String pkg = extractPackageFromWindowLike(wsOrAttrs);
+                    String pkg = extractPkg(wsOrAttrs);
                     if (!Config.isHidden(pkg)) return;
 
-                    markHandleTrusted(handle);
+                    // Set TRUSTED_OVERLAY flag via every known API path.
+                    // DO NOT touch touchableRegion — would break our own overlay's input.
+                    try {
+                        XposedHelpers.callMethod(handle, "setInputConfigMasked",
+                            INPUT_CONFIG_TRUSTED_OVERLAY, INPUT_CONFIG_TRUSTED_OVERLAY);
+                    } catch (Throwable ignore) {}
+                    try {
+                        XposedHelpers.callMethod(handle, "setInputConfig",
+                            INPUT_CONFIG_TRUSTED_OVERLAY, true);
+                    } catch (Throwable ignore) {}
+                    try {
+                        java.lang.reflect.Field f = handle.getClass().getField("inputConfig");
+                        int cur = f.getInt(handle);
+                        f.setInt(handle, cur | INPUT_CONFIG_TRUSTED_OVERLAY);
+                    } catch (Throwable ignore) {}
+                    for (String name : new String[]{"trustedOverlay", "isTrustedOverlay", "mTrustedOverlay"}) {
+                        try {
+                            java.lang.reflect.Field f = handle.getClass().getField(name);
+                            f.setBoolean(handle, true);
+                        } catch (Throwable ignore) {}
+                    }
                 }
             });
         }
     }
 
-    /** Apply TRUSTED_OVERLAY via every known path (A11 boolean field → A16 wrapper setters). */
-    private static void markHandleTrusted(Object handle) {
-        // A16 primary: InputWindowHandleWrapper.setInputConfigMasked(mask, value)
-        try {
-            XposedHelpers.callMethod(handle, "setInputConfigMasked",
-                INPUT_CONFIG_TRUSTED_OVERLAY, INPUT_CONFIG_TRUSTED_OVERLAY);
-        } catch (Throwable ignore) {}
-
-        // A13-A15: InputWindowHandle.setInputConfig(flags, boolean)
-        try {
-            XposedHelpers.callMethod(handle, "setInputConfig",
-                INPUT_CONFIG_TRUSTED_OVERLAY, true);
-        } catch (Throwable ignore) {}
-
-        // A13+: inputConfig raw int field (fallback if method missing)
-        try {
-            Field f = handle.getClass().getField("inputConfig");
-            int cur = f.getInt(handle);
-            f.setInt(handle, cur | INPUT_CONFIG_TRUSTED_OVERLAY);
-        } catch (Throwable ignore) {}
-
-        // A11-A12 legacy: boolean trustedOverlay field
-        for (String name : new String[]{"trustedOverlay", "isTrustedOverlay", "mTrustedOverlay"}) {
-            try {
-                Field f = handle.getClass().getField(name);
-                f.setBoolean(handle, true);
-            } catch (Throwable ignore) {}
-        }
-
-        // Zero the touchable region so our window is never counted as obscuring
-        try {
-            Object region = XposedHelpers.getObjectField(handle, "touchableRegion");
-            if (region != null) XposedHelpers.callMethod(region, "setEmpty");
-        } catch (Throwable ignore) {}
-        try {
-            XposedHelpers.callMethod(handle, "clearTouchableRegion");
-        } catch (Throwable ignore) {}
-    }
-
-    private static String extractPackageFromWindowLike(Object wsOrAttrs) {
+    private static String extractPkg(Object wsOrAttrs) {
         if (wsOrAttrs == null) return null;
         try {
             String n = wsOrAttrs.getClass().getName();
@@ -266,17 +208,23 @@ public final class SystemServerHooks {
         } catch (Throwable ignore) { return null; }
     }
 
+    /** Defeats HIDE_OVERLAY_WINDOWS. Safe — no-op on a non-critical method. */
+    private static void wmsHideOverlayNoop(LoadPackageParam lp) {
+        safeHookAll(lp, "com.android.server.wm.WindowState",
+            new String[]{"setHideOverlayWindows"}, XC_MethodReplacement.DO_NOTHING);
+        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
+            new String[]{"setHideOverlayWindows"}, XC_MethodReplacement.DO_NOTHING);
+    }
+
     // ==================================================================
-    // 4. Exhaustive dumpsys filtering (A11-A16)
+    // DUMP FILTERING (output-only, safe regardless of caller)
     // ==================================================================
 
     private static void wmsDumpText(LoadPackageParam lp) {
         safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{
-                "dump", "dumpWindowsLocked", "dumpWindowsNoHeaderLocked",
-                "writeToProtoLocked", "dumpSessionsLocked",
-                "dumpTokensLocked", "dumpDisplayContentsLocked",
-            },
+            new String[]{"dump", "dumpWindowsLocked", "dumpWindowsNoHeaderLocked",
+                         "writeToProtoLocked", "dumpSessionsLocked",
+                         "dumpTokensLocked", "dumpDisplayContentsLocked"},
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
                     Util.wrapPrintWriters(p);
@@ -289,7 +237,11 @@ public final class SystemServerHooks {
             new String[]{"dumpDebug", "dumpDebugLocked"},
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (isHiddenWindow(p.thisObject)) p.setResult(null);
+                    try {
+                        Object attrs = XposedHelpers.getObjectField(p.thisObject, "mAttrs");
+                        String pkg = (String) XposedHelpers.getObjectField(attrs, "packageName");
+                        if (Config.isHidden(pkg)) p.setResult(null);
+                    } catch (Throwable ignore) {}
                 }
             });
     }
@@ -321,519 +273,139 @@ public final class SystemServerHooks {
             new String[]{"dump"},
             new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (isHiddenWindow(p.thisObject)) p.setResult(null);
+                    try {
+                        Object attrs = XposedHelpers.getObjectField(p.thisObject, "mAttrs");
+                        String pkg = (String) XposedHelpers.getObjectField(attrs, "packageName");
+                        if (Config.isHidden(pkg)) p.setResult(null);
+                    } catch (Throwable ignore) {}
                 }
             });
     }
 
     // ==================================================================
-    // 5. forAllWindows — filter callbacks across the WindowContainer hierarchy
-    //
-    //    A11-A16: WindowContainer has two overloads:
-    //      void forAllWindows(Consumer<WindowState>, boolean traverseTopToBottom)
-    //      boolean forAllWindows(ToBooleanFunction<WindowState>, boolean traverseTopToBottom)
-    //    Also getWindow / getWindows variants on hierarchy classes.
+    // UID-GATED HOOKS (only lie to ACE)
     // ==================================================================
 
-    private static void windowContainerForAllWindows(LoadPackageParam lp) {
+    private static void gatedFocusedWindowFilter(LoadPackageParam lp) {
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;
+                if (isHiddenWindow(p.getResult())) p.setResult(null);
+            }
+        };
+        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
+            new String[]{"getFocusedWindow", "getFocusedWindowLocked",
+                         "getImeTargetFromDisplayId", "getFocusedWindowToken"}, h);
+        safeHookAll(lp, "com.android.server.wm.RootWindowContainer",
+            new String[]{"getTopFocusedDisplayContent", "computeFocusedWindow"}, h);
+    }
+
+    private static void gatedSingleWindowLookups(LoadPackageParam lp) {
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;
+                if (isResultHiddenOrWrapsHidden(p.getResult())) p.setResult(null);
+            }
+        };
+        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
+            new String[]{"getWindowInfo", "getWindow", "getWindowByToken",
+                         "findWindow", "findWindowFromToken", "getWindowClient",
+                         "windowFromTokenLocked", "windowFromToken", "windowByToken",
+                         "getWindowByName", "getImeWindow", "getStartingWindow",
+                         "getFocusedWindowForClient", "getParentWindow",
+                         "windowForClientLocked"}, h);
+    }
+
+    private static void gatedBinderListGetters(LoadPackageParam lp) {
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;
+                Object r = p.getResult();
+                if (r instanceof java.util.List) {
+                    java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
+                    while (it.hasNext()) {
+                        if (isHiddenWindow(it.next())) it.remove();
+                    }
+                }
+            }
+        };
+        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
+            new String[]{"getWindows", "getWindowList", "getWindowsForDisplay",
+                         "getVisibleWindowsForDisplayId", "getAllWindowLayers",
+                         "getAccessibilityWindowList"}, h);
+        safeHookAll(lp, "com.android.server.wm.DisplayContent",
+            new String[]{"getWindowList", "getWindowsForAccessibility",
+                         "getVisibleWindows"}, h);
+    }
+
+    private static void gatedForAllWindows(LoadPackageParam lp) {
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;   // system_server internals always get real data
+                if (p.args == null) return;
+                for (int i = 0; i < p.args.length; i++) {
+                    Object a = p.args[i];
+                    if (a == null) continue;
+                    String cn = a.getClass().getName();
+                    if (cn.contains("Consumer") || cn.contains("Function")
+                        || cn.contains("Predicate") || cn.contains("ToBooleanFunction")) {
+                        p.args[i] = wrapCallback(a);
+                    }
+                }
+            }
+        };
         String[] classes = {
             "com.android.server.wm.WindowContainer",
             "com.android.server.wm.DisplayContent",
             "com.android.server.wm.RootWindowContainer",
-            "com.android.server.wm.DisplayArea",
-            "com.android.server.wm.ActivityRecord",
-            "com.android.server.wm.Task",
-            "com.android.server.wm.TaskDisplayArea",
-            "com.android.server.wm.WindowToken",
-        };
-        String[] methods = {
-            "forAllWindows",
-            "forAllWindowsUnchecked",
-            "forAllActivities",
-            "forAllTasks",
-            "getWindow",
-            "getWindows",
         };
         for (String c : classes) {
-            safeHookAll(lp, c, methods, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (p.args == null) return;
-                    for (int i = 0; i < p.args.length; i++) {
-                        Object a = p.args[i];
-                        if (a == null) continue;
-                        String cn = a.getClass().getName();
-                        // Wrap any functional-interface callback so it skips our windows
-                        if (cn.contains("Consumer")
-                            || cn.contains("Function")
-                            || cn.contains("Predicate")
-                            || cn.contains("ToBooleanFunction")) {
-                            Object wrapped = WindowCallbackWrapper.wrap(a);
-                            if (wrapped != null) p.args[i] = wrapped;
-                        }
-                    }
-                }
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (r instanceof java.util.List) {
-                        java.util.List<?> list = (java.util.List<?>) r;
-                        java.util.Iterator<?> it = list.iterator();
-                        while (it.hasNext()) {
-                            if (isHiddenWindow(it.next())) it.remove();
-                        }
-                    } else if (isHiddenWindow(r)) {
-                        p.setResult(null);
-                    }
-                }
-            });
+            safeHookAll(lp, c, new String[]{"forAllWindows"}, h);
         }
     }
 
-    /**
-     * Dynamic proxy around a functional-interface callback (Consumer,
-     * ToBooleanFunction, Predicate, Function). Swallows invocations whose
-     * argument is one of our hidden windows.
-     *
-     * Performance-sensitive: forAllWindows is a hot path.
-     *  - Interface-array lookup is cached per callback class (not per call).
-     *  - The InvocationHandler is a dedicated class, not a lambda, so it
-     *    doesn't re-capture on every creation.
-     *  - Wrapper instances themselves are cached per inner callback instance
-     *    via a weak identity map, so repeated calls with the same callback
-     *    reuse the same Proxy.
-     */
-    private static final class WindowCallbackWrapper {
-
-        // Per-class interface cache. Cheap to look up, never invalidated —
-        // class interfaces are immutable.
-        private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Class<?>[]>
-            INTERFACE_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
-
-        // Per-instance wrapper cache. Weak identity map — entries evict when the
-        // inner callback becomes unreachable.
-        private static final java.util.Map<Object, Object> WRAPPER_CACHE =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-
-        /** Dedicated handler class — no lambda capture allocation per wrap(). */
-        private static final class FilteringHandler implements java.lang.reflect.InvocationHandler {
-            private final Object inner;
-            FilteringHandler(Object inner) { this.inner = inner; }
-
-            @Override
-            public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable {
-                if (args != null) {
-                    // Fast-path: only inspect args if first arg looks like a window-tree node.
-                    // Avoids calling isHiddenWindow on String/Integer/boolean params.
-                    for (Object a : args) {
-                        if (a == null) continue;
-                        if (isHiddenWindow(a)) {
-                            Class<?> rt = method.getReturnType();
-                            if (rt == boolean.class || rt == Boolean.class) return Boolean.FALSE;
-                            if (rt == int.class     || rt == Integer.class) return 0;
-                            return null;
+    private static Object wrapCallback(Object inner) {
+        try {
+            Class<?>[] ifaces = inner.getClass().getInterfaces();
+            if (ifaces.length == 0) return inner;
+            return java.lang.reflect.Proxy.newProxyInstance(
+                inner.getClass().getClassLoader(), ifaces,
+                (proxy, method, args) -> {
+                    if (args != null) {
+                        for (Object a : args) {
+                            if (isHiddenWindow(a)) {
+                                Class<?> rt = method.getReturnType();
+                                if (rt == boolean.class) return Boolean.FALSE;
+                                if (rt == int.class)     return 0;
+                                return null;
+                            }
                         }
                     }
-                }
-                return method.invoke(inner, args);
-            }
-        }
-
-        static Object wrap(Object inner) {
-            if (inner == null) return null;
-
-            // Reuse cached wrapper if we've seen this exact callback instance before
-            Object cached = WRAPPER_CACHE.get(inner);
-            if (cached != null) return cached;
-
-            Class<?>[] ifaces = INTERFACE_CACHE.computeIfAbsent(
-                inner.getClass(), WindowCallbackWrapper::collectInterfaces);
-            if (ifaces.length == 0) {
-                WRAPPER_CACHE.put(inner, inner);  // cache the "no wrap" decision too
-                return inner;
-            }
-            try {
-                Object proxy = java.lang.reflect.Proxy.newProxyInstance(
-                    inner.getClass().getClassLoader(), ifaces,
-                    new FilteringHandler(inner));
-                WRAPPER_CACHE.put(inner, proxy);
-                return proxy;
-            } catch (Throwable t) { return inner; }
-        }
-
-        /** Walk class hierarchy once per class, result cached in INTERFACE_CACHE. */
-        private static Class<?>[] collectInterfaces(Class<?> c) {
-            java.util.LinkedHashSet<Class<?>> set = new java.util.LinkedHashSet<>();
-            while (c != null && c != Object.class) {
-                for (Class<?> i : c.getInterfaces()) set.add(i);
-                c = c.getSuperclass();
-            }
-            return set.toArray(new Class<?>[0]);
-        }
+                    return method.invoke(inner, args);
+                });
+        } catch (Throwable t) { return inner; }
     }
 
     // ==================================================================
-    // 6. Focused / IME / token lookups
-    // ==================================================================
-
-    private static void focusedWindowFilter(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{
-                "getFocusedWindow", "getFocusedWindowLocked",
-                "getImeTargetFromDisplayId", "getFocusedWindowToken",
-            },
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (isHiddenWindow(p.getResult())) p.setResult(null);
-                }
-            });
-
-        safeHookAll(lp, "com.android.server.wm.RootWindowContainer",
-            new String[]{"getTopFocusedDisplayContent", "computeFocusedWindow"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (isHiddenWindow(p.getResult())) p.setResult(null);
-                }
-            });
-    }
-
-    private static void tokenLookupFilter(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{"windowForClientLocked"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    // If our own packages call this (legit own-process query), don't lie.
-                    try {
-                        Object session = p.args[0];
-                        if (session != null) {
-                            String caller = (String) XposedHelpers.getObjectField(session, "mPackageName");
-                            if (Config.isHidden(caller)) return;
-                        }
-                    } catch (Throwable ignore) {}
-                    if (isHiddenWindow(p.getResult())) p.setResult(null);
-                }
-            });
-    }
-
-    // ==================================================================
-    // 6b. Single-window lookups by token / hash / client
-    //
-    //    ACE knowing a specific binder token or client handle could query
-    //    one window directly, bypassing list enumeration. Every single-window
-    //    returner needs filtering, including wrappers like WindowInfo that
-    //    carry their own packageName field.
-    // ==================================================================
-
-    private static void singleWindowLookups(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{
-                "getWindowInfo",
-                "getWindow",
-                "getWindowByToken",
-                "findWindow",
-                "findWindowFromToken",
-                "getWindowClient",
-                "windowFromTokenLocked",
-                "windowFromToken",
-                "windowByToken",
-                "getWindowByName",
-                "getImeWindow",
-                "getStartingWindow",
-                "getFocusedWindowForClient",
-                "getParentWindow",
-            },
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (isResultHiddenOrWrapsHidden(r)) p.setResult(null);
-                }
-            });
-
-        safeHookAll(lp, "com.android.server.wm.RootWindowContainer",
-            new String[]{"getWindowByToken", "findWindow", "getWindow",
-                         "getImeTargetWindow", "getTopDisplayFocusedRootTask"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (isResultHiddenOrWrapsHidden(r)) p.setResult(null);
-                }
-            });
-
-        // DisplayContent single-window getters
-        safeHookAll(lp, "com.android.server.wm.DisplayContent",
-            new String[]{"getFocusedWindow", "getImeTargetWindow",
-                         "getImeTarget", "findWindowFromToken"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (isResultHiddenOrWrapsHidden(r)) p.setResult(null);
-                }
-            });
-
-        // WindowManagerInternal — called from accessibility + system UI
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService$LocalService",
-            new String[]{"getFocusedWindowToken", "getFocusedWindowTokenFromWindowStates",
-                         "getWindowName", "getImeTargetInfo", "getImeTargetWindow"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    // getWindowName returns a String that could contain our name
-                    if (r instanceof String) {
-                        String s = (String) r;
-                        if (Config.lineHasTarget(s)) { p.setResult(null); return; }
-                    }
-                    if (isResultHiddenOrWrapsHidden(r)) p.setResult(null);
-                }
-            });
-    }
-
-    /**
-     * True if the returned object is either:
-     *  - a WindowState owned by one of our packages (direct)
-     *  - a WindowInfo / wrapper struct that references or declares one of our packages
-     */
-    private static boolean isResultHiddenOrWrapsHidden(Object r) {
-        if (r == null) return false;
-
-        // Direct WindowState / WindowToken check
-        if (isHiddenWindow(r)) return true;
-
-        // WindowInfo wrapper — check mWindow / window fields
-        for (String f : new String[]{"mWindow", "window", "mWindowState", "windowState"}) {
-            try {
-                Object inner = XposedHelpers.getObjectField(r, f);
-                if (isHiddenWindow(inner)) return true;
-            } catch (Throwable ignore) {}
-        }
-
-        // WindowInfo may carry a packageName directly
-        for (String f : new String[]{"packageName", "mPackageName", "ownerPackageName"}) {
-            try {
-                Object v = XposedHelpers.getObjectField(r, f);
-                if (v instanceof String && Config.isHidden((String) v)) return true;
-            } catch (Throwable ignore) {}
-        }
-
-        // Check title / name for leaked strings
-        for (String f : new String[]{"title", "mTitle", "name", "mName"}) {
-            try {
-                Object v = XposedHelpers.getObjectField(r, f);
-                if (v instanceof String && Config.lineHasTarget((String) v)) return true;
-                // CharSequence.toString() for title variants
-                if (v != null && v instanceof CharSequence
-                    && Config.lineHasTarget(v.toString())) return true;
-            } catch (Throwable ignore) {}
-        }
-
-        return false;
-    }
-
-    // ==================================================================
-    // 7. Binder-serialized list getters
-    //
-    //    Hook every WMS method that returns a List/array of window-like objects
-    //    BEFORE it's serialized into the outgoing Binder Parcel.
-    //
-    //    Any ACE/libanogs direct Binder call that triggers one of these
-    //    methods gets a filtered list, so the raw Parcel bytes already
-    //    exclude our windows.
-    //
-    //    Methods vary by Android version — we try all known names and
-    //    silently skip ones that don't exist on this build.
-    // ==================================================================
-
-    private static void binderListGetters(LoadPackageParam lp) {
-        // WindowManagerService returning lists / arrays
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{
-                "getWindows",
-                "getWindowList",
-                "getWindowsForDisplay",
-                "getVisibleWindowsForDisplayId",
-                "getAllWindowLayers",
-                "getWindowsByDisplay",
-                "getAccessibilityWindowList",
-                "getImeTargetInfo",
-                "getWindowInsets",
-                "getFocusedWindowInfo",
-            },
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (r instanceof java.util.List) {
-                        java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
-                        while (it.hasNext()) {
-                            if (isHiddenWindow(it.next())) it.remove();
-                        }
-                    } else if (r.getClass().isArray()) {
-                        // Array variants — filter in-place by nulling matching slots
-                        Object[] arr = (Object[]) r;
-                        for (int i = 0; i < arr.length; i++) {
-                            if (isHiddenWindow(arr[i])) arr[i] = null;
-                        }
-                    } else if (isHiddenWindow(r)) {
-                        p.setResult(null);
-                    }
-                }
-            });
-
-        // DisplayContent-level getters that WMS may delegate to
-        safeHookAll(lp, "com.android.server.wm.DisplayContent",
-            new String[]{"getWindowList", "getWindowsForAccessibility",
-                         "getVisibleWindows", "getInputMethodWindowAndSubtitleWindows"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r instanceof java.util.List) {
-                        java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
-                        while (it.hasNext()) {
-                            if (isHiddenWindow(it.next())) it.remove();
-                        }
-                    }
-                }
-            });
-
-        // AccessibilityController / WindowManagerInternal — accessibility services
-        // call these and the result goes to the caller's process
-        safeHookAll(lp, "com.android.server.wm.AccessibilityController",
-            new String[]{"getWindowsOnDisplay", "getAllWindowsOnDisplay"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r instanceof java.util.List) {
-                        java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
-                        while (it.hasNext()) {
-                            Object entry = it.next();
-                            if (isHiddenWindow(entry)) { it.remove(); continue; }
-                            // AccessibilityWindowInfo may wrap a WindowState internally
-                            try {
-                                Object owner = XposedHelpers.getObjectField(entry, "mWindow");
-                                if (isHiddenWindow(owner)) it.remove();
-                            } catch (Throwable ignore) {}
-                        }
-                    }
-                }
-            });
-
-        // RootWindowContainer getters
-        safeHookAll(lp, "com.android.server.wm.RootWindowContainer",
-            new String[]{"getWindow", "getWindows", "getTopFocusedDisplayContent"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r instanceof java.util.List) {
-                        java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
-                        while (it.hasNext()) {
-                            if (isHiddenWindow(it.next())) it.remove();
-                        }
-                    } else if (isHiddenWindow(r)) {
-                        p.setResult(null);
-                    }
-                }
-            });
-    }
-
-    // ==================================================================
-    // 7b. TaskSnapshotController / AppSnapshotController
-    //
-    //    WMS keeps a per-task snapshot (HardwareBuffer + ComponentName) used
-    //    for the recent-apps thumbnail cache. The dump shows:
-    //      Entry token=27
-    //        topApp=ActivityRecord{... com.yervant.huntmem/.ui.MainActivity ...}
-    //        snapshot=TaskSnapshot{ mTopActivityComponent=com.yervant.huntmem/... }
-    //
-    //    ACE could query this cache via ActivityManager.getRecentTasks + the
-    //    snapshot APIs and see our packages. Hooks here:
-    //      - Return null from getSnapshot() for our tasks
-    //      - Skip recordSnapshot() for our tasks so the cache never gets our
-    //        thumbnail in the first place
+    // Safe one-way state filters
     // ==================================================================
 
     private static void taskSnapshotFilter(LoadPackageParam lp) {
-        String[] classes = {
-            "com.android.server.wm.TaskSnapshotController",
-            "com.android.server.wm.AppSnapshotController",         // A14+ rename
-            "com.android.server.wm.ActivitySnapshotController",    // A15+
-        };
-
-        // Getters — return null if the snapshot belongs to one of our packages
-        safeHookAll(lp, classes[0],
-            new String[]{"getSnapshot", "getTaskSnapshot", "getSnapshotForTask"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (isSnapshotHidden(p.getResult())) p.setResult(null);
-                }
-            });
-        safeHookAll(lp, classes[1],
-            new String[]{"getSnapshot", "getTaskSnapshot", "getSnapshotForTask"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (isSnapshotHidden(p.getResult())) p.setResult(null);
-                }
-            });
-        safeHookAll(lp, classes[2],
-            new String[]{"getSnapshot", "getTaskSnapshot", "getSnapshotForTask"},
-            new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (isSnapshotHidden(p.getResult())) p.setResult(null);
-                }
-            });
-
-        // Recorders — skip for our tasks so nothing is cached in the first place
-        XC_MethodHook skipRecord = new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam p) {
-                if (p.args == null) return;
-                for (Object a : p.args) {
-                    if (a == null) continue;
-                    // Task / ActivityRecord object — check its ComponentName
-                    try {
-                        Object cn = XposedHelpers.getObjectField(a, "mActivityComponent");
-                        if (cn != null) {
-                            String pkg = (String) XposedHelpers.callMethod(cn, "getPackageName");
-                            if (Config.isHidden(pkg)) { p.setResult(null); return; }
-                        }
-                    } catch (Throwable ignore) {}
-                    try {
-                        Object top = XposedHelpers.getObjectField(a, "mTopActivityComponent");
-                        if (top != null) {
-                            String pkg = (String) XposedHelpers.callMethod(top, "getPackageName");
-                            if (Config.isHidden(pkg)) { p.setResult(null); return; }
-                        }
-                    } catch (Throwable ignore) {}
-                    // Task.realActivity ComponentName
-                    try {
-                        Object real = XposedHelpers.getObjectField(a, "realActivity");
-                        if (real != null) {
-                            String pkg = (String) XposedHelpers.callMethod(real, "getPackageName");
-                            if (Config.isHidden(pkg)) { p.setResult(null); return; }
-                        }
-                    } catch (Throwable ignore) {}
-                }
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;
+                if (isSnapshotHidden(p.getResult())) p.setResult(null);
             }
         };
-        String[] recordMethods = {"recordSnapshot", "snapshotTask", "snapshotForSleeping",
-                                  "snapshotTaskLocked", "captureTaskSnapshot"};
-        for (String c : classes) {
-            safeHookAll(lp, c, recordMethods, skipRecord);
-        }
-
-        // Removers / cache queries — our entries should already be gone,
-        // but defensively make sure a cache dump doesn't leak them
-        for (String c : classes) {
-            safeHookAll(lp, c, new String[]{"dump"},
-                new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
-                        Util.wrapPrintWriters(p);
-                    }
-                });
+        for (String c : new String[]{
+            "com.android.server.wm.TaskSnapshotController",
+            "com.android.server.wm.AppSnapshotController",
+            "com.android.server.wm.ActivitySnapshotController"}) {
+            safeHookAll(lp, c,
+                new String[]{"getSnapshot", "getTaskSnapshot", "getSnapshotForTask"}, h);
         }
     }
 
-    /** True if a TaskSnapshot / cached entry references one of our packages. */
     private static boolean isSnapshotHidden(Object snap) {
         if (snap == null) return false;
         for (String f : new String[]{"mTopActivityComponent", "topActivityComponent",
@@ -848,157 +420,66 @@ public final class SystemServerHooks {
         return false;
     }
 
-    // ==================================================================
-    // 7c. RecentTasks — the task list behind getRecentTasks()
-    // ==================================================================
-
     private static void recentTasksFilter(LoadPackageParam lp) {
-        String[] classes = {
-            "com.android.server.wm.RecentTasks",
-            "com.android.server.am.RecentTasks",           // older A10-A11 location
-        };
-        String[] methods = {
-            "getRecentTasks",
-            "getRunningTasks",
-            "getRecentTasksImpl",
-            "createRecentTaskInfos",
-            "getAppTasks",
-        };
-        for (String c : classes) {
-            safeHookAll(lp, c, methods, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
-                    Object r = p.getResult();
-                    if (r == null) return;
-                    if (r instanceof java.util.List) {
-                        java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
-                        while (it.hasNext()) {
-                            if (Util.isHiddenTask(it.next())) it.remove();
-                        }
+        XC_MethodHook h = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (!isAceCalling()) return;
+                Object r = p.getResult();
+                if (r instanceof java.util.List) {
+                    java.util.Iterator<?> it = ((java.util.List<?>) r).iterator();
+                    while (it.hasNext()) {
+                        if (Util.isHiddenTask(it.next())) it.remove();
                     }
                 }
-            });
-
-            // isRecentsVisible / isHistoryTask / isVisibleRecentTask — don't claim
-            // ours is a visible recent task
+            }
+        };
+        for (String c : new String[]{"com.android.server.wm.RecentTasks",
+                                     "com.android.server.am.RecentTasks"}) {
             safeHookAll(lp, c,
-                new String[]{"isVisibleRecentTask", "isRecentsVisible", "isInRecents",
-                             "shouldKeepInRecents"},
-                new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam p) {
-                        if (p.args == null || p.args.length == 0) return;
-                        if (Util.isHiddenTask(p.args[0])) p.setResult(Boolean.FALSE);
-                    }
-                });
+                new String[]{"getRecentTasks", "getRunningTasks", "getRecentTasksImpl",
+                             "createRecentTaskInfos", "getAppTasks"}, h);
         }
-    }
-
-    // ==================================================================
-    // 8. setHideOverlayWindows no-op (HIDE_OVERLAY_WINDOWS defeat, A12+)
-    // ==================================================================
-
-    private static void wmsHideOverlayNoop(LoadPackageParam lp) {
-        safeHookAll(lp, "com.android.server.wm.WindowState",
-            new String[]{"setHideOverlayWindows"}, XC_MethodReplacement.DO_NOTHING);
-        safeHookAll(lp, "com.android.server.wm.WindowManagerService",
-            new String[]{"setHideOverlayWindows"}, XC_MethodReplacement.DO_NOTHING);
     }
 
     // ==================================================================
     // Helpers
     // ==================================================================
 
-    /**
-     * True if the object is a WindowState (or reference to one) owned by a
-     * hidden package. Null-safe.
-     *
-     * Performance-sensitive: called from forAllWindows filtering + focus
-     * filtering paths which run thousands of times/second.
-     *
-     *  - Direct Field access via cached Field objects, no XposedHelpers overhead.
-     *  - Per-class fast-path: once we learn which field-access route works for
-     *    a given class, subsequent calls use only that route.
-     *  - String identity / length check before Config.isHidden() to avoid
-     *    scanning HIDE_PACKAGES for every non-string object.
-     */
     static boolean isHiddenWindow(Object ws) {
         if (ws == null) return false;
-        Class<?> c = ws.getClass();
-        FieldPath path = FIELD_PATH_CACHE.get(c);
-        if (path == null) {
-            path = discoverFieldPath(c);
-            FIELD_PATH_CACHE.put(c, path);
-        }
-        if (path == FieldPath.NONE) return false;
-
         try {
-            String pkg = path.read(ws);
-            if (pkg == null) return false;
-            return Config.isHidden(pkg);
-        } catch (Throwable ignore) {
-            return false;
-        }
+            Object attrs = XposedHelpers.getObjectField(ws, "mAttrs");
+            if (attrs != null) {
+                String pkg = (String) XposedHelpers.getObjectField(attrs, "packageName");
+                if (Config.isHidden(pkg)) return true;
+            }
+        } catch (Throwable ignore) {}
+        try {
+            Object session = XposedHelpers.getObjectField(ws, "mSession");
+            if (session != null) {
+                String pkg = (String) XposedHelpers.getObjectField(session, "mPackageName");
+                if (Config.isHidden(pkg)) return true;
+            }
+        } catch (Throwable ignore) {}
+        return false;
     }
 
-    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, FieldPath>
-        FIELD_PATH_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
-
-    /**
-     * Encapsulates "how do I get the package name from an object of this class?"
-     * Resolved once per class, then reused for every call. Three known routes:
-     *   1. mAttrs.packageName  (WindowState)
-     *   2. mSession.mPackageName  (Session-owning objects)
-     *   3. packageName  (tokens, some records)
-     *   NONE = this class is not window-like, don't try again
-     */
-    private static final class FieldPath {
-        static final FieldPath NONE = new FieldPath(null, null);
-        final Field outer;
-        final Field inner;  // null means outer IS the String field
-        FieldPath(Field outer, Field inner) { this.outer = outer; this.inner = inner; }
-        String read(Object ws) throws IllegalAccessException {
-            if (outer == null) return null;
-            Object v = outer.get(ws);
-            if (v == null) return null;
-            if (inner == null) return (String) v;
-            return (String) inner.get(v);
+    private static boolean isResultHiddenOrWrapsHidden(Object r) {
+        if (r == null) return false;
+        if (isHiddenWindow(r)) return true;
+        for (String f : new String[]{"mWindow", "window", "mWindowState", "windowState"}) {
+            try {
+                Object inner = XposedHelpers.getObjectField(r, f);
+                if (isHiddenWindow(inner)) return true;
+            } catch (Throwable ignore) {}
         }
-    }
-
-    private static FieldPath discoverFieldPath(Class<?> c) {
-        // Try route 1: mAttrs.packageName
-        try {
-            Field attrs = findFieldWalking(c, "mAttrs");
-            Field pkg = findFieldWalking(attrs.getType(), "packageName");
-            attrs.setAccessible(true);
-            pkg.setAccessible(true);
-            return new FieldPath(attrs, pkg);
-        } catch (Throwable ignore) {}
-
-        // Try route 2: mSession.mPackageName
-        try {
-            Field session = findFieldWalking(c, "mSession");
-            Field pkg = findFieldWalking(session.getType(), "mPackageName");
-            session.setAccessible(true);
-            pkg.setAccessible(true);
-            return new FieldPath(session, pkg);
-        } catch (Throwable ignore) {}
-
-        // Try route 3: direct packageName
-        try {
-            Field pkg = findFieldWalking(c, "packageName");
-            pkg.setAccessible(true);
-            return new FieldPath(pkg, null);
-        } catch (Throwable ignore) {}
-
-        return FieldPath.NONE;
-    }
-
-    private static Field findFieldWalking(Class<?> c, String name) throws NoSuchFieldException {
-        while (c != null && c != Object.class) {
-            try { return c.getDeclaredField(name); }
-            catch (NoSuchFieldException e) { c = c.getSuperclass(); }
+        for (String f : new String[]{"packageName", "mPackageName", "ownerPackageName"}) {
+            try {
+                Object v = XposedHelpers.getObjectField(r, f);
+                if (v instanceof String && Config.isHidden((String) v)) return true;
+            } catch (Throwable ignore) {}
         }
-        throw new NoSuchFieldException(name);
+        return false;
     }
 
     private static void safeHookAll(LoadPackageParam lp, String className,
