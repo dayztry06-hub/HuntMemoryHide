@@ -16,33 +16,17 @@ public final class Config {
 
     public static final String[] HIDE_PACKAGES = {
         "com.yervant.huntmem",
-        "com.yervant.huntmem.lua",
-        "com.yervant.huntmemory",
-        "com.yervant.huntmemory.lua",
-        "io.github.yervant7.huntmem",
-        "io.github.yervant7.huntmemory",
         "com.gtm.vpointer",
     };
 
     public static final String[] HIDE_WINDOW_NAMES = {
-        "HuntMemory", "huntmem",
-        "LuaOverlay", "LuaEngine", "LuaCanvas",
-        "MemoryScanner", "OverlayService", "ScriptRenderer",
-        "VPointer", "vpointer", "PointerOverlay", "CursorOverlay",
+
     };
 
     // ==================================================================
     // Game packages — only filter when these are the Binder caller
     // ==================================================================
 
-    public static final String[] GAME_PACKAGES = {
-        "com.tencent.ig",
-        "com.pubg.krmobile",
-        "com.rekoo.pubgm",
-        "com.tencent.tmgp.pubgmhd",
-        "com.proximabeta.mf.uamo",
-        "com.garena.game.kgtw",
-        "com.riotgames.league.wildrifttw",
     public static final String[] GAME_PACKAGES = {
         "com.tencent.ig",                       // PUBG Mobile (global)
         "com.pubg.krmobile",                    // PUBG Mobile KR
@@ -52,8 +36,8 @@ public final class Config {
         "com.proximabeta.mf.uamo",              // Arena Breakout
         "com.garena.game.kgtw",                 // Honor of Kings TW
         "com.riotgames.league.wildrifttw",      // Wild Rift TW
-        "com.activision.callofduty.shooter",    // CoDM (if you play it)
-        "com.mobile.legends",                   // MLBB (if you play it)
+        "com.activision.callofduty.shooter",    // CoDM
+        "com.mobile.legends",                   // MLBB
     };
 
     // ==================================================================
