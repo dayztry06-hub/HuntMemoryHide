@@ -43,6 +43,17 @@ public final class Config {
         "com.proximabeta.mf.uamo",
         "com.garena.game.kgtw",
         "com.riotgames.league.wildrifttw",
+    public static final String[] GAME_PACKAGES = {
+        "com.tencent.ig",                       // PUBG Mobile (global)
+        "com.pubg.krmobile",                    // PUBG Mobile KR
+        "com.rekoo.pubgm",                      // PUBG Mobile VN
+        "com.tencent.tmgp.pubgmhd",             // Peacekeeper Elite (CN)
+        "com.tencent.rmcn",                     // Rust CN
+        "com.proximabeta.mf.uamo",              // Arena Breakout
+        "com.garena.game.kgtw",                 // Honor of Kings TW
+        "com.riotgames.league.wildrifttw",      // Wild Rift TW
+        "com.activision.callofduty.shooter",    // CoDM (if you play it)
+        "com.mobile.legends",                   // MLBB (if you play it)
     };
 
     // ==================================================================
