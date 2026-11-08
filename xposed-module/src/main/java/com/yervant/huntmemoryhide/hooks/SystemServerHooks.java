@@ -57,7 +57,34 @@ public final class SystemServerHooks {
         // One-way state queries, safe regardless of caller
         taskSnapshotFilter(lp);
         recentTasksFilter(lp);
+
+        // AMS/ATMS dump filtering — catches `dumpsys activity recents`
         amsAndAtmsDumpFilter(lp);
+    }
+
+    private static void amsAndAtmsDumpFilter(LoadPackageParam lp) {
+        String[] classes = {
+            "com.android.server.wm.ActivityTaskManagerService",
+            "com.android.server.wm.RecentTasks",
+            "com.android.server.am.ActivityManagerService",
+            "com.android.server.am.ActivityManagerShellCommand",
+            "com.android.server.wm.ActivityRecord",
+            "com.android.server.wm.Task",
+            "com.android.server.wm.TaskDisplayArea",
+        };
+        String[] methods = {
+            "dump", "dumpActivity", "dumpActivities", "dumpActivitiesLocked",
+            "dumpRecents", "dumpTasks", "dumpTasksLocked", "dumpRecentsLocked",
+            "dumpAppsLocked", "dumpProcessesLocked", "dumpRecentTasks",
+            "writeToProto",
+        };
+        for (String c : classes) {
+            safeHookAll(lp, c, methods, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    Util.wrapPrintWriters(p);
+                }
+            });
+        }
     }
 
     // ==================================================================
@@ -502,35 +529,6 @@ public final class SystemServerHooks {
             }
         } catch (Throwable t) {
             XposedBridge.log("[HMH] class " + className + " not found: " + t);
-        }
-    }
-
-    // ==================================================================
-    // AMS / ATMS dump filtering — catches `dumpsys activity recents`
-    // ==================================================================
-
-    private static void amsAndAtmsDumpFilter(LoadPackageParam lp) {
-        String[] classes = {
-            "com.android.server.wm.ActivityTaskManagerService",
-            "com.android.server.wm.RecentTasks",
-            "com.android.server.am.ActivityManagerService",
-            "com.android.server.am.ActivityManagerShellCommand",
-            "com.android.server.wm.ActivityRecord",
-            "com.android.server.wm.Task",
-            "com.android.server.wm.TaskDisplayArea",
-        };
-        String[] methods = {
-            "dump", "dumpActivity", "dumpActivities", "dumpActivitiesLocked",
-            "dumpRecents", "dumpTasks", "dumpTasksLocked", "dumpRecentsLocked",
-            "dumpAppsLocked", "dumpProcessesLocked", "dumpRecentTasks",
-            "writeToProto",
-        };
-        for (String c : classes) {
-            safeHookAll(lp, c, methods, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    Util.wrapPrintWriters(p);
-                }
-            });
         }
     }
 }
