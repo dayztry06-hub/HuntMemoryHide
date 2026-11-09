@@ -322,31 +322,35 @@ public final class AttackProbeV3 {
     }
 
     @SuppressLint("NewApi")
-    private static void roleHolders(Context ctx, V3Logger log) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            log.line("  [skip] RoleManager not on API<29"); return;
-        }
-        try {
-            RoleManager rm = (RoleManager) ctx.getSystemService(Context.ROLE_SERVICE);
-            if (rm == null) { log.line("  [skip] RoleManager null"); return; }
-            String[] roles = {
-                    RoleManager.ROLE_ASSISTANT, RoleManager.ROLE_BROWSER,
-                    RoleManager.ROLE_DIALER, RoleManager.ROLE_HOME,
-                    "android.app.role.SYSTEM_GALLERY",
-            };
-            List<String> hits = new ArrayList<>();
-            for (String role : roles) {
-                try {
-                    List<String> holders = rm.getRoleHolders(role);
-                    for (String h : holders) {
-                        for (String tgt : TARGET_PACKAGES) if (tgt.equals(h)) hits.add(role + "→" + h);
-                    }
-                } catch (Throwable ignore) {}
-            }
-            if (hits.isEmpty()) log.pass("RoleManager.getRoleHolders (" + roles.length + " roles) → no target hits");
-            else log.leak("RoleManager.getRoleHolders → " + hits);
-        } catch (Throwable t) { log.line("  [err] RoleManager: " + t.getMessage()); }
+private static void roleHolders(Context ctx, V3Logger log) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        log.line("  [skip] RoleManager not on API<29"); return;
     }
+    try {
+        RoleManager rm = (RoleManager) ctx.getSystemService(Context.ROLE_SERVICE);
+        if (rm == null) { log.line("  [skip] RoleManager null"); return; }
+        String[] roles = {
+                RoleManager.ROLE_ASSISTANT, RoleManager.ROLE_BROWSER,
+                RoleManager.ROLE_DIALER, RoleManager.ROLE_HOME,
+                "android.app.role.SYSTEM_GALLERY",
+        };
+        List<String> hits = new ArrayList<>();
+        for (String role : roles) {
+            try {
+                // Reflection block replaces rm.getRoleHolders(role)
+                List<String> holders = new ArrayList<>();
+                java.lang.reflect.Method method = rm.getClass().getMethod("getRoleHolders", String.class);
+                holders = (List<String>) method.invoke(rm, role);
+
+                for (String h : holders) {
+                    for (String tgt : TARGET_PACKAGES) if (tgt.equals(h)) hits.add(role + "→" + h);
+                }
+            } catch (Throwable ignore) {}
+        }
+        if (hits.isEmpty()) log.pass("RoleManager.getRoleHolders (" + roles.length + " roles) → no target hits");
+        else log.leak("RoleManager.getRoleHolders → " + hits);
+    } catch (Throwable t) { log.line("  [err] RoleManager: " + t.getMessage()); }
+}
 
     private static void deviceAdmins(Context ctx, V3Logger log) {
         try {
