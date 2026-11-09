@@ -43,14 +43,15 @@ public final class Config {
         "com.tencent.ig",                       // PUBG Mobile (global)
         "com.pubg.krmobile",                    // PUBG Mobile KR
         "com.rekoo.pubgm",                      // PUBG Mobile VN
-        "com.tencent.tmgp.pubgmhd",             // Peacekeeper Elite (CN)
-        "com.tencent.rmcn",                     // Delta Force / rmcn
+        "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",
+        "com.tencent.rmcn",                     // Rust
         "com.proximabeta.mf.uamo",              // Arena Breakout
         "com.garena.game.kgtw",                 // Honor of Kings TW
         "com.riotgames.league.wildrifttw",      // Wild Rift TW
         "com.activision.callofduty.shooter",    // CoDM
         "com.mobile.legends",                   // MLBB
         "com.dayztry.windowspy",                // OverlayCanary test APK
+        "com.eltavine.duckdetector",
     };
 
     // ==================================================================
