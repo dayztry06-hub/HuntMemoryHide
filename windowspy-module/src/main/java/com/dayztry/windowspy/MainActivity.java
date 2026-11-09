@@ -410,39 +410,50 @@ public class MainActivity extends Activity {
      * either [LEAK] with evidence or [OK] / [PASS]. Final line reports total
      * LEAK / PASS count. A clean run on a working module should report 0 LEAKs.
      */
-    private void runAttackProbe() {
-        line(""); line("### ATTACK PROBE @ " + ts() + " ###");
-        leakCount = 0; passCount = 0;
+private void runAttackProbe() {
+    line(""); 
+    line("### ATTACK PROBE @ " + ts() + " ###");
+    leakCount = 0; 
+    passCount = 0;
 
-        for (String tgt : ATTACK_TARGETS) {
-            line(""); line("--- target: " + tgt + " ---");
-            probe_getPackageInfo(tgt);
-            probe_getApplicationInfo(tgt);
-            probe_queryIntentActivities(tgt);
-            probe_queryIntentServices(tgt);
-            probe_resolveActivity(tgt);
-            probe_contentProvider(tgt);
-            probe_filePaths(tgt);
-        }
-
-        line(""); line("--- global process + proc probes ---");
-        probe_getPackagesForUidRange();
-        probe_getRunningAppProcesses();
-        probe_getRunningServices();
-        probe_procCmdline();
-        probe_procStatus();
-        probe_procSelfMaps();
-        probe_inputDevices();
-// ===== v3: modern vectors (AppOps/A11y/FG svc/kernel visibility) =====
-AttackProbeV3.runAll(this, new AttackProbeV3.V3Logger() {
-    @Override public void line(String s) { MainActivity.this.line(s); }
-    @Override public void leak(String s) { MainActivity.this.leak(s); }
-    @Override public void pass(String s) { MainActivity.this.pass(s); }
-});
-        line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
-        updateCounter();
-        scrollDown();
+    // 1. Package & File Probes
+    for (String tgt : ATTACK_TARGETS) {
+        line(""); 
+        line("--- target: " + tgt + " ---");
+        probe_getPackageInfo(tgt);
+        probe_getApplicationInfo(tgt);
+        probe_queryIntentActivities(tgt);
+        probe_queryIntentServices(tgt);
+        probe_resolveActivity(tgt);
+        probe_contentProvider(tgt);
+        probe_filePaths(tgt);
     }
+
+    // 2. Global / Process Probes
+    line(""); 
+    line("--- global process + proc probes ---");
+    probe_getPackagesForUidRange();
+    probe_getRunningAppProcesses();
+    probe_getRunningServices();
+    probe_procCmdline();
+    probe_procStatus();
+    probe_procSelfMaps();
+    probe_inputDevices();
+
+    // 3. Modern Vectors (AppOps / A11y / Foreground Service)
+    // This MUST go here, after the basic probes, before the summary.
+    AttackProbeV3.runAll(this, new AttackProbeV3.V3Logger() {
+        @Override public void line(String s) { MainActivity.this.line(s); }
+        @Override public void leak(String s) { MainActivity.this.leak(s); }
+        @Override public void pass(String s) { MainActivity.this.pass(s); }
+    });
+
+    // 4. Summary
+    line(""); 
+    line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
+    updateCounter();
+    scrollDown();
+}
 
     // ---- Tier 1: PackageManager direct enumeration ----
 
