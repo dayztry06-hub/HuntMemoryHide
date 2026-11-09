@@ -21,6 +21,7 @@ public final class Config {
     public static final String[] HIDE_PACKAGES = {
         "com.yervant.huntmem",
         "com.gtm.vpointer",
+        "com.k2tap.master",        
     };
 
     // Window-title fragments that identify our overlays even on lines
