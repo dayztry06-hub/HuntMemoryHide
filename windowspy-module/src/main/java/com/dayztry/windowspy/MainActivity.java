@@ -433,7 +433,12 @@ public class MainActivity extends Activity {
         probe_procStatus();
         probe_procSelfMaps();
         probe_inputDevices();
-
+// ===== v3: modern vectors (AppOps/A11y/FG svc/kernel visibility) =====
+AttackProbeV3.runAll(this, new AttackProbeV3.V3Logger() {
+    @Override public void line(String s) { MainActivity.this.line(s); }
+    @Override public void leak(String s) { MainActivity.this.leak(s); }
+    @Override public void pass(String s) { MainActivity.this.pass(s); }
+});
         line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
         updateCounter();
         scrollDown();
