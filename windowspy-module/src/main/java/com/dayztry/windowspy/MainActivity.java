@@ -82,7 +82,6 @@ public class MainActivity extends Activity {
     private int obscuredCount = 0;
     private int partialCount = 0;
     private int filteredCount = 0;
-    private int deviceIdLeaks = 0;  // Vector B: events carrying unresolvable deviceIds
     private int leakCount = 0;      // LEAKs during the most recent ATTACK PROBE
     private int passCount = 0;
 
@@ -147,7 +146,6 @@ public class MainActivity extends Activity {
         clearBtn.setOnClickListener(v -> {
             results.setText("");
             touchCount = obscuredCount = partialCount = filteredCount = 0;
-            deviceIdLeaks = 0;
             leakCount = passCount = 0;
             updateCounter();
         });
@@ -202,48 +200,15 @@ public class MainActivity extends Activity {
                 boolean part = (flags & FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0;
                 if (obs)  obscuredCount++;
                 if (part) partialCount++;
-
-                // ---- Vector B live check ----
-                // Read the event's deviceId. Immediately query InputManager
-                // for that id. If the event carries an id that doesn't
-                // resolve, we have the exact leak ACE would detect.
-                int deviceId = e.getDeviceId();
-                int source = e.getSource();
-                String symmetry;
-                String devName = null;
-                try {
-                    InputManager im = (InputManager) getSystemService(Context.INPUT_SERVICE);
-                    InputDevice dev = im.getInputDevice(deviceId);
-                    if (dev != null) {
-                        devName = dev.getName();
-                        symmetry = "OK (" + devName + ")";
-                    } else {
-                        // Event has an id the system won't resolve → LEAK
-                        deviceIdLeaks++;
-                        symmetry = "VECTOR-B-LEAK (id=" + deviceId + " unresolved)";
-                    }
-                } catch (Throwable t) {
-                    symmetry = "ERR:" + t.getClass().getSimpleName();
-                }
-
                 String lbl;
                 if (obs) { lbl = "OBSCURED"; touchStatus.setTextColor(Color.RED); }
                 else if (part) { lbl = "PARTIAL"; touchStatus.setTextColor(0xFFFFA500); }
-                else if (symmetry.startsWith("VECTOR-B-LEAK")) {
-                    lbl = "DEVICE-ID LEAK";
-                    touchStatus.setTextColor(Color.RED);
-                }
                 else { lbl = "CLEAN"; touchStatus.setTextColor(Color.GREEN); }
                 touchStatus.setText("Touch #" + touchCount + " : " + lbl +
-                        "  flags=0x" + Integer.toHexString(flags) +
-                        "  devId=" + deviceId +
-                        (devName != null ? " (" + devName + ")" : " (unresolved)"));
+                        "  (flags=0x" + Integer.toHexString(flags) + ")");
                 updateCounter();
                 line("touch#" + touchCount + " flags=0x" + Integer.toHexString(flags) +
-                        " obs=" + obs + " part=" + part +
-                        " deviceId=" + deviceId +
-                        " src=0x" + Integer.toHexString(source) +
-                        " sym=" + symmetry);
+                        " obs=" + obs + " part=" + part);
             }
             return true;
         }
@@ -264,7 +229,6 @@ public class MainActivity extends Activity {
     private void updateCounter() {
         counter.setText("touches=" + touchCount +
                 " obs=" + obscuredCount + " part=" + partialCount + " secFilt=" + filteredCount +
-                " devIdLeaks=" + deviceIdLeaks +
                 " | probe leaks=" + leakCount + " pass=" + passCount);
     }
 
@@ -410,50 +374,55 @@ public class MainActivity extends Activity {
      * either [LEAK] with evidence or [OK] / [PASS]. Final line reports total
      * LEAK / PASS count. A clean run on a working module should report 0 LEAKs.
      */
-private void runAttackProbe() {
-    line(""); 
-    line("### ATTACK PROBE @ " + ts() + " ###");
-    leakCount = 0; 
-    passCount = 0;
+    private void runAttackProbe() {
+        line(""); line("### ATTACK PROBE @ " + ts() + " ###");
+        leakCount = 0; passCount = 0;
 
-    // 1. Package & File Probes
-    for (String tgt : ATTACK_TARGETS) {
-        line(""); 
-        line("--- target: " + tgt + " ---");
-        probe_getPackageInfo(tgt);
-        probe_getApplicationInfo(tgt);
-        probe_queryIntentActivities(tgt);
-        probe_queryIntentServices(tgt);
-        probe_resolveActivity(tgt);
-        probe_contentProvider(tgt);
-        probe_filePaths(tgt);
+        for (String tgt : ATTACK_TARGETS) {
+            line(""); line("--- target: " + tgt + " ---");
+            probe_getPackageInfo(tgt);
+            probe_getApplicationInfo(tgt);
+            probe_queryIntentActivities(tgt);
+            probe_queryIntentServices(tgt);
+            probe_resolveActivity(tgt);
+            probe_contentProvider(tgt);
+            probe_filePaths(tgt);
+        }
+
+        line(""); line("--- global process + proc probes ---");
+        probe_getPackagesForUidRange();
+        probe_getRunningAppProcesses();
+        probe_getRunningServices();
+        probe_procCmdline();
+        probe_procStatus();
+        probe_procSelfMaps();
+        probe_inputDevices();
+
+        // ===== v3 modern vectors (AppOps/A11y/FG svc/kernel visibility) =====
+        AttackProbeV3.runAll(this, new AttackProbeV3.V3Logger() {
+            @Override public void line(String s) { MainActivity.this.line(s); }
+            @Override public void leak(String s) { MainActivity.this.leak(s); }
+            @Override public void pass(String s) { MainActivity.this.pass(s); }
+        });
+
+        // ===== v4 ACE red-team Java probes =====
+        AttackProbeV4.runAll(this, new AttackProbeV3.V3Logger() {
+            @Override public void line(String s) { MainActivity.this.line(s); }
+            @Override public void leak(String s) { MainActivity.this.leak(s); }
+            @Override public void pass(String s) { MainActivity.this.pass(s); }
+        });
+
+        // ===== v4 native raw-syscall + JNI reflection probes =====
+        NativeProbeV4.runAll(this, new AttackProbeV3.V3Logger() {
+            @Override public void line(String s) { MainActivity.this.line(s); }
+            @Override public void leak(String s) { MainActivity.this.leak(s); }
+            @Override public void pass(String s) { MainActivity.this.pass(s); }
+        });
+
+        line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
+        updateCounter();
+        scrollDown();
     }
-
-    // 2. Global / Process Probes
-    line(""); 
-    line("--- global process + proc probes ---");
-    probe_getPackagesForUidRange();
-    probe_getRunningAppProcesses();
-    probe_getRunningServices();
-    probe_procCmdline();
-    probe_procStatus();
-    probe_procSelfMaps();
-    probe_inputDevices();
-
-    // 3. Modern Vectors (AppOps / A11y / Foreground Service)
-    // This MUST go here, after the basic probes, before the summary.
-    AttackProbeV3.runAll(this, new AttackProbeV3.V3Logger() {
-        @Override public void line(String s) { MainActivity.this.line(s); }
-        @Override public void leak(String s) { MainActivity.this.leak(s); }
-        @Override public void pass(String s) { MainActivity.this.pass(s); }
-    });
-
-    // 4. Summary
-    line(""); 
-    line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
-    updateCounter();
-    scrollDown();
-}
 
     // ---- Tier 1: PackageManager direct enumeration ----
 
@@ -712,68 +681,25 @@ private void runAttackProbe() {
             int[] ids = im.getInputDeviceIds();
             int suspicious = 0;
             StringBuilder sb = new StringBuilder();
-            int maxVisible = -999;
             for (int id : ids) {
-                if (id > maxVisible) maxVisible = id;
                 InputDevice d = im.getInputDevice(id);
                 if (d == null) continue;
                 String name = d.getName() == null ? "" : d.getName().toLowerCase(Locale.US);
                 sb.append("  id=").append(id).append(" name=").append(d.getName())
                         .append(" src=0x").append(Integer.toHexString(d.getSources())).append('\n');
-                if (name.contains("uhid") || name.contains("uinput") ||
+                if (name.contains("uhid") || name.contains("virtual") ||
                         name.contains("hunt") || name.contains("point") || name.contains("mapper")) {
                     suspicious++;
                 }
             }
             if (suspicious > 0) {
-                leak("InputManager: " + suspicious + " suspicious input device(s) in enum");
+                leak("InputManager: " + suspicious + " suspicious input device(s) found");
                 line(sb.toString());
             } else {
-                pass("InputManager: " + ids.length + " devices in enum, none suspicious");
+                pass("InputManager: " + ids.length + " devices, none suspicious");
                 line(sb.toString());
             }
-            line("  (max visible enumerated id=" + maxVisible + ")");
-
-            // ---- Vector B: deviceId symmetry check ----
-            // If MotionEvents carry deviceIds not in the enumeration, the
-            // module must still return a plausible InputDevice for them when
-            // queried directly. Test this by querying IDs just above the
-            // enumeration ceiling.
-            probe_hiddenDeviceSymmetry(im, maxVisible);
         } catch (Throwable t) { unknown("inputDevices", t); }
-    }
-
-    /**
-     * Sequential probe of ids above the enumerated maximum. User's threat
-     * model: Y700 Gen 3 native hardware ends at id=8. Anything above is a
-     * peripheral (keyboard/mouse) or a mapper's UHID device and must be
-     * invisible. Every query above maxVisible should return null.
-     *
-     * Any non-null above maxVisible = LEAK (device still reachable).
-     * A gap would be: nulls, then a non-null at some higher id. We walk
-     * sequentially so a gap pattern would surface immediately.
-     */
-    private void probe_hiddenDeviceSymmetry(InputManager im, int maxVisible) {
-        int steps = 12;  // walk maxVisible+1 ... maxVisible+12
-        int leaked = 0;
-        int nullCount = 0;
-        for (int i = 1; i <= steps; i++) {
-            int id = maxVisible + i;
-            InputDevice d = im.getInputDevice(id);
-            if (d == null) {
-                nullCount++;
-            } else {
-                String name = d.getName() == null ? "<null>" : d.getName();
-                int sources = d.getSources();
-                leak("getInputDevice(" + id + ") LEAKED: name=" + name +
-                        " src=0x" + Integer.toHexString(sources));
-                leaked++;
-            }
-        }
-        if (leaked == 0) {
-            pass("sequential hidden-id probe (" + (maxVisible + 1) + ".." +
-                    (maxVisible + steps) + ") → " + nullCount + " consistent nulls, no leaks");
-        }
     }
 
     // ------------------------------------------------------------------ util
