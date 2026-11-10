@@ -21,6 +21,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+    - name: Set up Android NDK
+      uses: nttld/setup-ndk@v1
+      with:
+        ndk-version: r26d
+
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3

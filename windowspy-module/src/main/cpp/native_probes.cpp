@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OverlayCanary v4 — Native probes (libtersafe/libanogs equivalents)
+ *
+ * Bypasses every Java-level hook by using raw ARM64 svc #0 syscalls directly
+ * into the kernel. libc PLT/GOT hooks don't affect us. Mimics ACE's own
+ * libtersafe.so / libanogs.so techniques.
+ *
+ * Probes implemented:
+ *   N1  raw_faccessat() for 20+ root paths (APatch/KSU/Magisk/su)
+ *   N2  raw PATH enumeration + /su check in each dir
+ *   N3  raw openat+read on /proc/self/maps (bypass libc) for tamper libs
+ *   N4  JNI PackageManager.getInstalledPackages called from C++
+ *       (verifies HMA filters at Binder regardless of caller language)
+ *   N5  JNI MediaDrm.getPropertyByteArray("deviceUniqueId") read
+ *       (Widevine TEE anchor; detects if attestation forgery broke it)
+ *   N6  ClassLoader chain depth via JNI reflection (ART ClassLinker proxy)
+ *
+ * Author: dayztry
+ */
+
+#include <jni.h>
+#include <android/log.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+#define LOG_TAG "NativeProbeV4"
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
+
+/* =============== Raw ARM64 syscalls (bypass libc) =============== */
+
+#define __NR_faccessat   48
+#define __NR_openat      56
+#define __NR_close       57
+#define __NR_read        63
+
+#define AT_FDCWD         (-100)
+#define F_OK             0
+#define O_RDONLY         0
+
+static inline long raw_syscall1(long nr, long a0) {
+    register long x8 asm("x8") = nr;
+    register long x0 asm("x0") = a0;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long raw_syscall3(long nr, long a0, long a1, long a2) {
+    register long x8 asm("x8") = nr;
+    register long x0 asm("x0") = a0;
+    register long x1 asm("x1") = a1;
+    register long x2 asm("x2") = a2;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    return x0;
+}
+
+static inline long raw_syscall4(long nr, long a0, long a1, long a2, long a3) {
+    register long x8 asm("x8") = nr;
+    register long x0 asm("x0") = a0;
+    register long x1 asm("x1") = a1;
+    register long x2 asm("x2") = a2;
+    register long x3 asm("x3") = a3;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+}
+
+static inline long raw_faccessat(int dirfd, const char *path, int mode, int flags) {
+    return raw_syscall4(__NR_faccessat, (long)dirfd, (long)path, (long)mode, (long)flags);
+}
+
+static inline long raw_openat(int dirfd, const char *path, int flags, int mode) {
+    return raw_syscall4(__NR_openat, (long)dirfd, (long)path, (long)flags, (long)mode);
+}
+
+static inline long raw_read(int fd, void *buf, long count) {
+    return raw_syscall3(__NR_read, (long)fd, (long)buf, count);
+}
+
+static inline long raw_close(int fd) {
+    return raw_syscall1(__NR_close, (long)fd);
+}
+
+/* =============== Logger callback into Java V3Logger =============== */
+
+static jmethodID g_mid_line = nullptr;
+static jmethodID g_mid_leak = nullptr;
+static jmethodID g_mid_pass = nullptr;
+
+static void log_line(JNIEnv *env, jobject logger, const char *msg) {
+    jstring js = env->NewStringUTF(msg);
+    env->CallVoidMethod(logger, g_mid_line, js);
+    env->DeleteLocalRef(js);
+}
+static void log_leak(JNIEnv *env, jobject logger, const char *msg) {
+    jstring js = env->NewStringUTF(msg);
+    env->CallVoidMethod(logger, g_mid_leak, js);
+    env->DeleteLocalRef(js);
+}
+static void log_pass(JNIEnv *env, jobject logger, const char *msg) {
+    jstring js = env->NewStringUTF(msg);
+    env->CallVoidMethod(logger, g_mid_pass, js);
+    env->DeleteLocalRef(js);
+}
+
+static bool cache_logger_methods(JNIEnv *env, jobject logger) {
+    if (g_mid_line && g_mid_leak && g_mid_pass) return true;
+    jclass cls = env->GetObjectClass(logger);
+    g_mid_line = env->GetMethodID(cls, "line", "(Ljava/lang/String;)V");
+    g_mid_leak = env->GetMethodID(cls, "leak", "(Ljava/lang/String;)V");
+    g_mid_pass = env->GetMethodID(cls, "pass", "(Ljava/lang/String;)V");
+    env->DeleteLocalRef(cls);
+    return g_mid_line && g_mid_leak && g_mid_pass;
+}
+
+/* =============== Probe N1: root path scan via raw faccessat =============== */
+
+static const char *kRootPaths[] = {
+    "/data/adb/ksu",
+    "/data/adb/ap",
+    "/data/adb/apatch",
+    "/data/adb/magisk",
+    "/data/adb/modules",
+    "/data/adb/post-fs-data.d",
+    "/data/adb/service.d",
+    "/data/adb/ksud",
+    "/data/adb/apd",
+    "/data/adb/ap/bin",
+    "/data/adb/ap/bin/apd",
+    "/data/adb/ap/bin/magiskpolicy",
+    "/data/adb/kpms",
+    "/sbin/su",
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/system/bin/.ext/.su",
+    "/system/sd/xbin/su",
+    "/system/xbin/daemonsu",
+    "/data/local/xbin/su",
+    "/data/local/bin/su",
+    "/su/bin/su",
+    "/su/xbin/su",
+    nullptr
+};
+
+static void probe_root_paths(JNIEnv *env, jobject logger) {
+    char buf[512];
+    int hit_count = 0;
+    char hits[4096];
+    hits[0] = 0;
+    for (int i = 0; kRootPaths[i]; i++) {
+        long r = raw_faccessat(AT_FDCWD, kRootPaths[i], F_OK, 0);
+        if (r == 0) {
+            hit_count++;
+            size_t rem = sizeof(hits) - strlen(hits) - 1;
+            if (rem > strlen(kRootPaths[i]) + 2) {
+                if (hits[0]) strncat(hits, ", ", rem);
+                strncat(hits, kRootPaths[i], rem);
+            }
+        }
+    }
+    if (hit_count == 0) {
+        log_pass(env, logger, "[native] raw_faccessat root paths — none exist (APatch stealth working)");
+    } else {
+        snprintf(buf, sizeof(buf), "[native] raw_faccessat root paths visible (%d) → %s", hit_count, hits);
+        log_leak(env, logger, buf);
+    }
+}
+
+/* =============== Probe N2: PATH + /su check via raw syscall =============== */
+
+static void probe_path_su(JNIEnv *env, jobject logger) {
+    const char *path = getenv("PATH");
+    if (!path) {
+        log_line(env, logger, "  [native] PATH env unset");
+        return;
+    }
+    char path_copy[1024];
+    strncpy(path_copy, path, sizeof(path_copy) - 1);
+    path_copy[sizeof(path_copy) - 1] = 0;
+
+    char buf[1024];
+    int hit_count = 0;
+    char hits[1024]; hits[0] = 0;
+
+    char *saveptr = nullptr;
+    for (char *tok = strtok_r(path_copy, ":", &saveptr); tok; tok = strtok_r(nullptr, ":", &saveptr)) {
+        char candidate[512];
+        snprintf(candidate, sizeof(candidate), "%s/su", tok);
+        long r = raw_faccessat(AT_FDCWD, candidate, F_OK, 0);
+        if (r == 0) {
+            hit_count++;
+            size_t rem = sizeof(hits) - strlen(hits) - 1;
+            if (hits[0]) strncat(hits, ", ", rem);
+            strncat(hits, candidate, rem);
+        }
+    }
+
+    if (hit_count == 0) {
+        snprintf(buf, sizeof(buf), "[native] $PATH su scan — not found in any PATH dir");
+        log_pass(env, logger, buf);
+    } else {
+        snprintf(buf, sizeof(buf), "[native] $PATH su scan (%d) → %s", hit_count, hits);
+        log_leak(env, logger, buf);
+    }
+}
+
+/* =============== Probe N3: raw openat+read on /proc/self/maps =============== */
+
+static const char *kMapTokens[] = {
+    "libshadowhook", "libdobby", "libwhale", "libsubstrate",
+    "libxposed", "liblspd", "libfrida", "libgum", "libriru",
+    "lsposed", "/data/adb/", nullptr
+};
+
+static void probe_self_maps_native(JNIEnv *env, jobject logger) {
+    long fd = raw_openat(AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) {
+        log_line(env, logger, "  [native] /proc/self/maps raw openat failed (unusual)");
+        return;
+    }
+    char buf[4096];
+    char hits[1024]; hits[0] = 0;
+    int hit_count = 0;
+    long n;
+    char leftover[4096]; leftover[0] = 0;
+    int leftover_len = 0;
+
+    while ((n = raw_read((int)fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = 0;
+        // Walk line by line, prepending leftover
+        char *line_start = buf;
+        for (long i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                buf[i] = 0;
+                // Check this line for tokens
+                for (int j = 0; kMapTokens[j]; j++) {
+                    if (strstr(line_start, kMapTokens[j])) {
+                        if (strstr(hits, kMapTokens[j]) == nullptr) {
+                            size_t rem = sizeof(hits) - strlen(hits) - 1;
+                            if (hits[0]) strncat(hits, ", ", rem);
+                            strncat(hits, kMapTokens[j], rem);
+                            hit_count++;
+                        }
+                    }
+                }
+                line_start = buf + i + 1;
+            }
+        }
+        (void)leftover; (void)leftover_len;  // simple scan; don't worry about mid-line splits
+    }
+    raw_close((int)fd);
+
+    char msg[2048];
+    if (hit_count == 0) {
+        snprintf(msg, sizeof(msg), "[native] raw read /proc/self/maps — no tamper-lib tokens");
+        log_pass(env, logger, msg);
+    } else {
+        snprintf(msg, sizeof(msg), "[native] raw read /proc/self/maps → %s", hits);
+        log_leak(env, logger, msg);
+    }
+}
+
+/* =============== Probe N4: PackageManager from JNI =============== *
+ *
+ * Equivalent to ACE calling PackageManager.getInstalledPackages from
+ * C++ via CallObjectMethod — Java hooks that intercept at the Java API
+ * layer get bypassed. HMA's PMS Binder-level filter should still catch
+ * this because it filters at the AIDL layer, before the result crosses
+ * back to any process (Java or native).
+ */
+
+static const char *kTargets[] = {
+    "com.yervant.huntmem",
+    "com.yervant.huntmemhide",
+    "com.gtm.vpointer",
+    "me.weishu.exp",
+    "org.lsposed.manager",
+    "me.bmax.apatch",
+    nullptr
+};
+
+static void probe_native_pm_enum(JNIEnv *env, jobject logger, jobject context) {
+    jclass clsCtx = env->GetObjectClass(context);
+    jmethodID midGetPM = env->GetMethodID(clsCtx, "getPackageManager",
+                                          "()Landroid/content/pm/PackageManager;");
+    jobject pm = env->CallObjectMethod(context, midGetPM);
+    env->DeleteLocalRef(clsCtx);
+    if (!pm) { log_line(env, logger, "  [native] getPackageManager returned null"); return; }
+
+    jclass clsPM = env->GetObjectClass(pm);
+    jmethodID midGetInstalled = env->GetMethodID(clsPM, "getInstalledPackages",
+                                                  "(I)Ljava/util/List;");
+    jobject list = env->CallObjectMethod(pm, midGetInstalled, 0);
+    env->DeleteLocalRef(clsPM);
+    if (!list) { log_line(env, logger, "  [native] getInstalledPackages returned null"); return; }
+
+    jclass clsList = env->GetObjectClass(list);
+    jmethodID midSize = env->GetMethodID(clsList, "size", "()I");
+    jmethodID midGet = env->GetMethodID(clsList, "get", "(I)Ljava/lang/Object;");
+    jint n = env->CallIntMethod(list, midSize);
+    env->DeleteLocalRef(clsList);
+
+    jclass clsPI = env->FindClass("android/content/pm/PackageInfo");
+    jfieldID fidPkgName = env->GetFieldID(clsPI, "packageName", "Ljava/lang/String;");
+
+    char hits[1024]; hits[0] = 0;
+    int hit_count = 0;
+
+    for (jint i = 0; i < n; i++) {
+        jobject pi = env->CallObjectMethod(list, midGet, i);
+        jstring pkgName = (jstring) env->GetObjectField(pi, fidPkgName);
+        if (pkgName) {
+            const char *pkg = env->GetStringUTFChars(pkgName, nullptr);
+            if (pkg) {
+                for (int t = 0; kTargets[t]; t++) {
+                    if (strcmp(pkg, kTargets[t]) == 0) {
+                        hit_count++;
+                        size_t rem = sizeof(hits) - strlen(hits) - 1;
+                        if (hits[0]) strncat(hits, ", ", rem);
+                        strncat(hits, pkg, rem);
+                    }
+                }
+                env->ReleaseStringUTFChars(pkgName, pkg);
+            }
+            env->DeleteLocalRef(pkgName);
+        }
+        env->DeleteLocalRef(pi);
+    }
+    env->DeleteLocalRef(list);
+    env->DeleteLocalRef(pm);
+    env->DeleteLocalRef(clsPI);
+
+    char msg[2048];
+    if (hit_count == 0) {
+        snprintf(msg, sizeof(msg), "[native] JNI PackageManager.getInstalledPackages(%d) → no target hits (HMA Binder filter holds)", n);
+        log_pass(env, logger, msg);
+    } else {
+        snprintf(msg, sizeof(msg), "[native] JNI PackageManager.getInstalledPackages(%d) → LEAKS: %s", n, hits);
+        log_leak(env, logger, msg);
+    }
+}
+
+/* =============== Probe N5: Widevine deviceUniqueId via JNI MediaDrm =============== */
+
+static void probe_widevine_device_id(JNIEnv *env, jobject logger) {
+    jclass clsUuid = env->FindClass("java/util/UUID");
+    jmethodID ctor = env->GetMethodID(clsUuid, "<init>", "(JJ)V");
+    // Widevine UUID: EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED
+    jobject widevine = env->NewObject(clsUuid, ctor,
+                                      (jlong)0xEDEF8BA979D64ACELL,
+                                      (jlong)0xA3C827DCD51D21EDLL);
+    env->DeleteLocalRef(clsUuid);
+
+    jclass clsMD = env->FindClass("android/media/MediaDrm");
+    if (!clsMD) {
+        log_line(env, logger, "  [native] MediaDrm class not found");
+        env->DeleteLocalRef(widevine);
+        return;
+    }
+    jmethodID mdCtor = env->GetMethodID(clsMD, "<init>", "(Ljava/util/UUID;)V");
+    jobject md = env->NewObject(clsMD, mdCtor, widevine);
+    env->DeleteLocalRef(widevine);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        log_line(env, logger, "  [native] MediaDrm(Widevine UUID) threw — device not Widevine-equipped?");
+        env->DeleteLocalRef(clsMD);
+        return;
+    }
+
+    jmethodID midGetProp = env->GetMethodID(clsMD, "getPropertyByteArray", "(Ljava/lang/String;)[B");
+    jstring propName = env->NewStringUTF("deviceUniqueId");
+    jbyteArray arr = (jbyteArray) env->CallObjectMethod(md, midGetProp, propName);
+    env->DeleteLocalRef(propName);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        log_line(env, logger, "  [native] MediaDrm.getPropertyByteArray(deviceUniqueId) threw");
+        env->DeleteLocalRef(md);
+        env->DeleteLocalRef(clsMD);
+        return;
+    }
+    if (!arr) {
+        log_line(env, logger, "  [native] MediaDrm deviceUniqueId returned null");
+        env->DeleteLocalRef(md);
+        env->DeleteLocalRef(clsMD);
+        return;
+    }
+
+    jsize len = env->GetArrayLength(arr);
+    jbyte *bytes = env->GetByteArrayElements(arr, nullptr);
+    char hex[64]; hex[0] = 0;
+    for (int i = 0; i < len && i < 8; i++) {
+        char h[4]; snprintf(h, sizeof(h), "%02x", (unsigned char)bytes[i]);
+        strncat(hex, h, sizeof(hex) - strlen(hex) - 1);
+    }
+    env->ReleaseByteArrayElements(arr, bytes, JNI_ABORT);
+
+    char msg[256];
+    snprintf(msg, sizeof(msg), "[native] Widevine deviceUniqueId (%d bytes) first 8: %s%s",
+             (int)len, hex, len > 8 ? "..." : "");
+    log_line(env, logger, msg);
+    // No LEAK/PASS verdict — it's for diagnostic comparison. If this changes
+    // between app sessions, attestation forgery is rotating. If it's absent
+    // on a Widevine-equipped device, TEESimulator broke the HAL path.
+
+    env->DeleteLocalRef(arr);
+    env->DeleteLocalRef(md);
+    env->DeleteLocalRef(clsMD);
+}
+
+/* =============== Probe N6: ClassLoader chain depth via JNI reflection =============== *
+ *
+ * Simpler proxy for traversing ART's class_loaders_ linked list. Walks
+ * the ClassLoader parent chain from this native .so's loader. Clean app:
+ * 2-3. LSPosed in-process: 10+. Avoids touching ART internals (per-ABI
+ * fragile) while catching the same signal.
+ */
+static void probe_classloader_chain(JNIEnv *env, jobject logger, jobject thisObj) {
+    jclass clsObj = env->GetObjectClass(thisObj);
+    jclass clsClass = env->FindClass("java/lang/Class");
+    jmethodID midGetCL = env->GetMethodID(clsClass, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject cl = env->CallObjectMethod(clsObj, midGetCL);
+    env->DeleteLocalRef(clsObj);
+
+    jclass clsCL = env->FindClass("java/lang/ClassLoader");
+    jmethodID midGetParent = env->GetMethodID(clsCL, "getParent", "()Ljava/lang/ClassLoader;");
+
+    int depth = 0;
+    while (cl && depth < 20) {
+        depth++;
+        jobject next = env->CallObjectMethod(cl, midGetParent);
+        env->DeleteLocalRef(cl);
+        cl = next;
+    }
+    env->DeleteLocalRef(clsCL);
+    env->DeleteLocalRef(clsClass);
+
+    char msg[128];
+    if (depth <= 4) {
+        snprintf(msg, sizeof(msg), "[native] ClassLoader chain depth=%d (clean, no Xposed in-process)", depth);
+        log_pass(env, logger, msg);
+    } else if (depth <= 8) {
+        snprintf(msg, sizeof(msg), "  [native] ClassLoader chain depth=%d — moderate, check Xposed scope", depth);
+        log_line(env, logger, msg);
+    } else {
+        snprintf(msg, sizeof(msg), "[native] ClassLoader chain depth=%d → LSPosed loaded in-process", depth);
+        log_leak(env, logger, msg);
+    }
+}
+
+/* =============== JNI entry =============== */
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dayztry_windowspy_NativeProbeV4_runAllNative(
+        JNIEnv *env,
+        jclass /* thisClass */,
+        jobject logger,
+        jobject context) {
+
+    if (!cache_logger_methods(env, logger)) {
+        ALOGW("cache_logger_methods failed");
+        return;
+    }
+
+    log_line(env, logger, "");
+    log_line(env, logger, "### NATIVE PROBES (svc #0 raw syscalls + JNI reflection) ###");
+
+    log_line(env, logger, "");
+    log_line(env, logger, "--- Raw syscall path forensics ---");
+    probe_root_paths(env, logger);
+    probe_path_su(env, logger);
+    probe_self_maps_native(env, logger);
+
+    log_line(env, logger, "");
+    log_line(env, logger, "--- JNI reflection probes ---");
+    probe_native_pm_enum(env, logger, context);
+    probe_widevine_device_id(env, logger);
+    probe_classloader_chain(env, logger, context);
+
+    log_line(env, logger, "");
+    log_line(env, logger, "### NATIVE PROBES DONE ###");
+}
