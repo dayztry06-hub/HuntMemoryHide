@@ -61,8 +61,10 @@ public final class AttackProbeV4 {
     static final int    EXPECTED_NUM_CPUS_MIN = 8;                // 1x X4 + 5x A720 + 2x A520
     static final int    EXPECTED_NUM_CPUS_MAX = 8;
 
-    /** Input devices expected on stock Y700 Gen 3 (names from `/proc/bus/input/devices`). */
+    /** Input devices expected on stock Y700 Gen 3 (names from `/proc/bus/input/devices`).
+     *  "Virtual" is the Android id=-1 sentinel — always present on every device. */
     static final String[] EXPECTED_INPUT_NAMES = {
+            "Virtual",
             "gpio-keys",
             "pmic_pwrkey",
             "pmic_resin",
@@ -510,10 +512,21 @@ public final class AttackProbeV4 {
             Method m = sp.getMethod("get", String.class, String.class);
             String enforce = (String) m.invoke(null, "ro.boot.selinux", "");
             String enforceMode = readFile("/sys/fs/selinux/enforce");
-            if ("1".equals(enforceMode) && (enforce.isEmpty() || "enforcing".equals(enforce))) {
-                log.pass("SELinux enforcing (healthy)");
+
+            /* /sys/fs/selinux/enforce is NOT app-readable when SELinux is enforcing
+             * (that's the whole point — enforcing policy denies the read). An EACCES
+             * / null result here means SELinux IS enforcing. Only readable when
+             * permissive (or on dev kernels with policy relaxed). */
+            boolean fileSaysEnforcing = enforceMode == null || "1".equals(enforceMode);
+            boolean fileSaysPermissive = "0".equals(enforceMode);
+            boolean propSaysPermissive = "permissive".equalsIgnoreCase(enforce);
+
+            if (fileSaysPermissive || propSaysPermissive) {
+                log.leak("SELinux PERMISSIVE: ro.boot.selinux=" + enforce + " /sys/fs/selinux/enforce=" + enforceMode);
+            } else if (fileSaysEnforcing) {
+                log.pass("SELinux enforcing (healthy — enforce file hidden by policy as expected)");
             } else {
-                log.leak("SELinux NOT enforcing: ro.boot.selinux=" + enforce + " /sys/fs/selinux/enforce=" + enforceMode);
+                log.line("  [info] SELinux state ambiguous: ro.boot.selinux=" + enforce + " enforce=" + enforceMode);
             }
         } catch (Throwable t) {
             log.line("  [err] SELinux probe: " + t.getMessage());

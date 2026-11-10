@@ -448,6 +448,13 @@ public class MainActivity extends Activity {
             @Override public void pass(String s) { MainActivity.this.pass(s); }
         });
 
+        // ===== v5 anomaly & side-channel (soft fingerprinting) =====
+        AttackProbeV5.runAll(this, new AttackProbeV3.V3Logger() {
+            @Override public void line(String s) { MainActivity.this.line(s); }
+            @Override public void leak(String s) { MainActivity.this.leak(s); }
+            @Override public void pass(String s) { MainActivity.this.pass(s); }
+        });
+
         line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
         updateCounter();
         scrollDown();
