@@ -451,7 +451,7 @@ static void probe_classloader_chain(JNIEnv *env, jobject logger, jobject thisObj
 /* =============== JNI entry =============== */
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_dayztry_windowspy_NativeProbeV4_runAllNative(
+Java_com_dayztry_windowspy_AttackProbeV4_runAllNative(
         JNIEnv *env,
         jclass /* thisClass */,
         jobject logger,

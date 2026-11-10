@@ -405,15 +405,8 @@ public class MainActivity extends Activity {
             @Override public void pass(String s) { MainActivity.this.pass(s); }
         });
 
-        // ===== v4 ACE red-team Java probes =====
+        // ===== v4 ACE red-team (Java + native svc #0 in one entry) =====
         AttackProbeV4.runAll(this, new AttackProbeV3.V3Logger() {
-            @Override public void line(String s) { MainActivity.this.line(s); }
-            @Override public void leak(String s) { MainActivity.this.leak(s); }
-            @Override public void pass(String s) { MainActivity.this.pass(s); }
-        });
-
-        // ===== v4 native raw-syscall + JNI reflection probes =====
-        NativeProbeV4.runAll(this, new AttackProbeV3.V3Logger() {
             @Override public void line(String s) { MainActivity.this.line(s); }
             @Override public void leak(String s) { MainActivity.this.leak(s); }
             @Override public void pass(String s) { MainActivity.this.pass(s); }
