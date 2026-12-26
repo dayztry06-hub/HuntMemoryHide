@@ -15,6 +15,9 @@
  *   N5  JNI MediaDrm.getPropertyByteArray("deviceUniqueId") read
  *       (Widevine TEE anchor; detects if attestation forgery broke it)
  *   N6  ClassLoader chain depth via JNI reflection (ART ClassLinker proxy)
+ *   N7  (v6) dl_iterate_phdr generic module-anomaly scan — name-agnostic
+ *       counterpart to N3; flags ANY unexpected mapped object, not just
+ *       ones already on the hardcoded token list
  *
  * Author: dayztry
  */
@@ -24,6 +27,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <link.h>
+#include <vector>
+#include <string>
 
 #define LOG_TAG "NativeProbeV4"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -448,7 +454,102 @@ static void probe_classloader_chain(JNIEnv *env, jobject logger, jobject thisObj
     }
 }
 
-/* =============== JNI entry =============== */
+/* =============== Probe N7 (v6): generic dl_iterate_phdr module-anomaly scan =============== *
+ *
+ * Lists every ELF object mapped into THIS process and flags any whose path
+ * isn't on a small stock-Bionic/ART/NDK allowlist. This is the generic,
+ * name-agnostic counterpart to N3's hardcoded token scan: it catches an
+ * injected library we've never heard of, not just ones we already have a
+ * name for.
+ *
+ * Scope honesty, read before trusting a PASS here: HuntMemoryHide hooks
+ * ONLY system_server and explicitly never injects into this (or any game)
+ * process — confirmed by reading its HideModule.java, which bails out
+ * unless lp.packageName.equals("android"). So this probe structurally
+ * CANNOT see HuntMemoryHide; that's its own design, not a gap in this scan.
+ * This probe is for catching something that DOES inject into app
+ * processes instead: a Frida gadget, a Riru/Zygisk module scoped wider
+ * than "android", an LSPosed scope misconfiguration, a cheat's own
+ * injected .so, etc.
+ */
+
+static const char *kAllowlistSubstrings[] = {
+    "/apex/com.android.art/", "/apex/com.android.runtime/",
+    "/system/lib64/", "/system/lib/", "/vendor/lib64/", "/vendor/lib/",
+    "/system_ext/lib64/", "/system_ext/lib/", "/product/lib64/", "/product/lib/",
+    "linker64", "linker",
+    "libnative_probes.so",   // ourselves
+    nullptr
+};
+
+struct ModuleScanCtx {
+    std::vector<std::string> unexpected;
+    int total = 0;
+};
+
+static int module_scan_cb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
+    auto *ctx = static_cast<ModuleScanCtx *>(data);
+    ctx->total++;
+    if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
+        // Anonymous/path-less mapping (memfd, JIT blob, etc.) — always
+        // worth flagging; stock Bionic/ART modules all have real paths.
+        ctx->unexpected.emplace_back("<anonymous/no-path mapping>");
+        return 0;
+    }
+    bool allowed = false;
+    for (int i = 0; kAllowlistSubstrings[i]; i++) {
+        if (strstr(info->dlpi_name, kAllowlistSubstrings[i])) { allowed = true; break; }
+    }
+    if (!allowed) ctx->unexpected.emplace_back(info->dlpi_name);
+    return 0;
+}
+
+static void probe_module_list_anomaly(JNIEnv *env, jobject logger) {
+    ModuleScanCtx ctx;
+    dl_iterate_phdr(module_scan_cb, &ctx);
+
+    char msg[4096];
+    if (ctx.unexpected.empty()) {
+        snprintf(msg, sizeof(msg),
+                 "[native] dl_iterate_phdr module scan (%d mapped objects) — all on stock allowlist",
+                 ctx.total);
+        log_pass(env, logger, msg);
+    } else {
+        std::string joined;
+        size_t shown = ctx.unexpected.size() < 12 ? ctx.unexpected.size() : 12;
+        for (size_t i = 0; i < shown; i++) {
+            if (i) joined += ", ";
+            joined += ctx.unexpected[i];
+        }
+        if (ctx.unexpected.size() > shown) {
+            joined += " (+" + std::to_string(ctx.unexpected.size() - shown) + " more)";
+        }
+        snprintf(msg, sizeof(msg),
+                 "[native] dl_iterate_phdr module scan (%d total, %zu unexpected) -> %s",
+                 ctx.total, ctx.unexpected.size(), joined.c_str());
+        log_leak(env, logger, msg);
+    }
+}
+
+/* =============== JNI entry (v6) =============== */
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dayztry_windowspy_AttackProbeV6_runNativeV6(
+        JNIEnv *env,
+        jclass /* thisClass */,
+        jobject logger) {
+
+    if (!cache_logger_methods(env, logger)) {
+        ALOGW("cache_logger_methods failed (V6)");
+        return;
+    }
+
+    log_line(env, logger, "");
+    log_line(env, logger, "--- Native generic module-anomaly scan (dl_iterate_phdr) ---");
+    probe_module_list_anomaly(env, logger);
+}
+
+/* =============== JNI entry (v4) =============== */
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_dayztry_windowspy_AttackProbeV4_runAllNative(

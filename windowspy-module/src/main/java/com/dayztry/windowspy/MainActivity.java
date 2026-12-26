@@ -19,6 +19,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
 import android.util.Log;
 import android.view.Display;
 import android.view.InputDevice;
@@ -45,15 +48,20 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * OverlayCanary v2 — hardened ACE simulator.
+ * OverlayCanary v6 — hardened ACE simulator.
  *
  * SCAN             : passive visibility baseline (a11y, appops, WMG, display).
- * ATTACK PROBE     : active enumeration against hardcoded targets:
- *                    com.yervant.huntmem + com.gtm.vpointer. Reports PASS/LEAK
- *                    for 15 user-space detection paths that a game-UID ACE
- *                    could realistically use on Android 16.
+ * ATTACK PROBE     : active enumeration against hardcoded targets, plus v3/v4/v5
+ *                    modern/root/anomaly probes and v6's compositor-exposure,
+ *                    self-overlay-integrity and generic (non-package-keyed) sweeps.
+ *                    Reports PASS/LEAK/WARN for every detection path a game-UID
+ *                    ACE — or, for the root-assisted v6 probes explicitly marked
+ *                    [priv], a privileged/kernel-level observer — could use.
  * setHideOverlayWindows : proves the permission-gated API is unreachable from
  *                    a game-UID caller (InvocationTargetException = correct).
+ * Self-integrity monitor : runs continuously (not just on button press) while
+ *                    this activity is resumed — see onResume/onPause and
+ *                    AttackProbeV6.startContinuousSelfIntegrityMonitor.
  *
  * OverlayCanary's package (com.dayztry.windowspy) must be in HuntMemoryHide's
  * Config.GAME_PACKAGES so our module's isAceCalling() UID gate treats these
@@ -85,8 +93,13 @@ public class MainActivity extends Activity {
     private int deviceIdLeaks = 0;  // Vector B: events carrying unresolvable deviceIds
     private int leakCount = 0;      // LEAKs during the most recent ATTACK PROBE
     private int passCount = 0;
+    private int warnCount = 0;      // advisory v6 findings — not auto-counted as LEAKs
 
     private boolean hideOverlayActive = false;
+
+    // v6: self-overlay-integrity marker + its continuous-monitor stop handle.
+    private AttackProbeV6.MarkerView integrityMarker;
+    private Runnable stopIntegrityMonitor;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -98,7 +111,7 @@ public class MainActivity extends Activity {
         root.setPadding(24, 24, 24, 24);
 
         TextView title = new TextView(this);
-        title.setText("OverlayCanary v2 — A16 ACE simulator");
+        title.setText("OverlayCanary v6 — A16 ACE simulator");
         title.setTextColor(Color.WHITE);
         title.setTextSize(16f);
         root.addView(title);
@@ -110,7 +123,7 @@ public class MainActivity extends Activity {
         root.addView(touchStatus);
 
         counter = new TextView(this);
-        counter.setText("touches=0 obs=0 part=0 secFilt=0 | probe leaks=0 pass=0");
+        counter.setText("touches=0 obs=0 part=0 secFilt=0 | probe \u2717leaks=0 \u2713pass=0 !warn=0");
         counter.setTextColor(Color.LTGRAY);
         counter.setTextSize(12f);
         root.addView(counter);
@@ -148,7 +161,7 @@ public class MainActivity extends Activity {
             results.setText("");
             touchCount = obscuredCount = partialCount = filteredCount = 0;
             deviceIdLeaks = 0;
-            leakCount = passCount = 0;
+            leakCount = passCount = warnCount = 0;
             updateCounter();
         });
         buttons.addView(clearBtn);
@@ -167,8 +180,13 @@ public class MainActivity extends Activity {
 
         setContentView(root);
 
+        // v6: tiny known-color marker strip, added as the first child of
+        // `root` above. Its composited pixels are read back by
+        // AttackProbeV6's self-integrity check — see onResume/onPause.
+        integrityMarker = AttackProbeV6.installMarker(this, root);
+
         line("==========================================");
-        line("OverlayCanary v2 boot");
+        line("OverlayCanary v6 boot");
         line("device  = " + Build.MANUFACTURER + " " + Build.MODEL);
         line("android = " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
         line("my uid  = " + android.os.Process.myUid());
@@ -180,6 +198,28 @@ public class MainActivity extends Activity {
             runPassiveScan();
             runAttackProbe();
         }, 500);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // v6: start the passive, continuous self-overlay-integrity watch —
+        // this is the "without us knowing" check: it keeps running every
+        // few seconds regardless of whether anyone presses ATTACK PROBE,
+        // and logs the instant it first sees a mismatch.
+        if (stopIntegrityMonitor == null) {
+            stopIntegrityMonitor = AttackProbeV6.startContinuousSelfIntegrityMonitor(
+                    this, integrityMarker, v6Logger(), 2000L);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (stopIntegrityMonitor != null) {
+            stopIntegrityMonitor.run();
+            stopIntegrityMonitor = null;
+        }
     }
 
     @Override
@@ -265,7 +305,7 @@ public class MainActivity extends Activity {
         counter.setText("touches=" + touchCount +
                 " obs=" + obscuredCount + " part=" + partialCount + " secFilt=" + filteredCount +
                 " devIdLeaks=" + deviceIdLeaks +
-                " | probe leaks=" + leakCount + " pass=" + passCount);
+                " | probe \u2717leaks=" + leakCount + " \u2713pass=" + passCount + " !warn=" + warnCount);
     }
 
     // ------------------------------------------------------------------ passive scan
@@ -412,7 +452,7 @@ public class MainActivity extends Activity {
      */
     private void runAttackProbe() {
         line(""); line("### ATTACK PROBE @ " + ts() + " ###");
-        leakCount = 0; passCount = 0;
+        leakCount = 0; passCount = 0; warnCount = 0;
 
         for (String tgt : ATTACK_TARGETS) {
             line(""); line("--- target: " + tgt + " ---");
@@ -455,9 +495,27 @@ public class MainActivity extends Activity {
             @Override public void pass(String s) { MainActivity.this.pass(s); }
         });
 
-        line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount + " pass=" + passCount + " ###");
+        // ===== v6 compositor exposure + self-integrity + generic sweeps =====
+        AttackProbeV6.runAll(this, integrityMarker, v6Logger());
+
+        line(""); line("### ATTACK PROBE DONE — leaks=" + leakCount +
+                " pass=" + passCount + " warn=" + warnCount + " ###");
         updateCounter();
         scrollDown();
+    }
+
+    /** Shared v6 logger wiring — same instance used by the button-triggered
+     *  battery and by the continuous background self-integrity monitor. */
+    private AttackProbeV6.V6Logger v6Logger() {
+        return new AttackProbeV6.V6Logger() {
+            @Override public void line(String s) { MainActivity.this.line(s); }
+            @Override public void leak(String s) { MainActivity.this.leak(s); }
+            @Override public void pass(String s) { MainActivity.this.pass(s); }
+            @Override public void leakEx(String what, String why) { MainActivity.this.leakEx(what, why); }
+            @Override public void passEx(String what, String why) { MainActivity.this.passEx(what, why); }
+            @Override public void warn(String what, String why) { MainActivity.this.warn(what, why); }
+            @Override public void info(String what) { MainActivity.this.info(what); }
+        };
     }
 
     // ---- Tier 1: PackageManager direct enumeration ----
@@ -789,14 +847,60 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    // ------------------------------------------------------------------ reporting
+    //
+    // Convention (v6): every finding is one of four kinds, always rendered the
+    // same way so the eye can scan a long run fast:
+    //   [LEAK]  detection confirmed — counted, red.    leak()/leakEx() adds a line
+    //           explaining WHY it matters, indented under the finding.
+    //   [PASS]  confirmed clean — counted, green.      passEx() can add WHY it's
+    //           actually proven clean, not just silent.
+    //   [WARN]  advisory, not proof — amber, NOT counted as a leak (see v6 Tier H:
+    //           a third-party SAW grant or a11y service can have an innocent
+    //           explanation, so it's flagged for a human to read, not auto-failed).
+    //   [INFO]  pure diagnostic, no verdict — gray.
+    // Section banners ("### ... ###", "--- ... ---") get their own color so
+    // tiers are easy to pick out while scrolling.
+
     private void leak(String msg) {
         leakCount++;
-        line("  [LEAK] " + msg);
+        line("  \u2717 [LEAK] " + msg);
     }
 
     private void pass(String msg) {
         passCount++;
-        line("  [PASS] " + msg);
+        line("  \u2713 [PASS] " + msg);
+    }
+
+    /** Confirmed detection, with a one-line reason why it matters, indented
+     *  under the finding so it reads as "what" then "so what". */
+    private void leakEx(String what, String why) {
+        leakCount++;
+        line("  \u2717 [LEAK] " + what);
+        if (why != null && !why.isEmpty()) line("        \u21B3 " + why);
+    }
+
+    /** Confirmed-clean, with a one-line reason explaining what was actually
+     *  proven (vs. just "nothing happened to show up"). */
+    private void passEx(String what, String why) {
+        passCount++;
+        line("  \u2713 [PASS] " + what);
+        if (why != null && !why.isEmpty()) line("        \u21B3 " + why);
+    }
+
+    /** Advisory finding — NOT counted as a leak. Use for anything that can
+     *  have an innocent explanation (a third-party overlay app the user
+     *  installed themselves, etc.) and needs a human glance, not an
+     *  automatic fail. */
+    private void warn(String what, String why) {
+        warnCount++;
+        line("  ! [WARN] " + what);
+        if (why != null && !why.isEmpty()) line("        \u21B3 " + why);
+    }
+
+    /** Pure diagnostic — no PASS/LEAK/WARN verdict implied. */
+    private void info(String what) {
+        line("  \u00B7 [INFO] " + what);
     }
 
     private void unknown(String tag, Throwable t) {
@@ -844,7 +948,32 @@ public class MainActivity extends Activity {
 
     private void line(String s) {
         Log.i(TAG, s);
-        results.append(s + "\n");
+        results.append(colorize(s));
+    }
+
+    /** Color a line by content, so the report structure reads at a glance
+     *  without touching any of the ~90 existing probe call sites across
+     *  MainActivity/V3/V4/V5/V6/native_probes.cpp — they all just call
+     *  line()/leak()/pass() with plain strings, same as before; only how
+     *  this one method renders them changed. */
+    private static CharSequence colorize(String s) {
+        int color;
+        String trimmed = s.trim();
+        if (trimmed.contains("[LEAK]"))        color = 0xFFFF5C5C; // red
+        else if (trimmed.contains("[PASS]"))   color = 0xFF5CFF8F; // green
+        else if (trimmed.contains("[WARN]"))   color = 0xFFFFB454; // amber
+        else if (trimmed.contains("[INFO]"))   color = 0xFF9AA5B1; // gray
+        else if (trimmed.startsWith("\u21B3")) color = 0xFF7A8699; // explanation sub-line, dimmer gray
+        else if (trimmed.startsWith("###"))    color = 0xFF7FC7FF; // tier/run banner
+        else if (trimmed.startsWith("===") || trimmed.startsWith("---"))
+            color = 0xFFCFCFCF;                                    // section header
+        else if (trimmed.startsWith("[err]") || trimmed.contains("ERR:"))
+            color = 0xFFFF8080;                                    // soft error, not a counted LEAK
+        else color = Color.WHITE;
+
+        SpannableString sp = new SpannableString(s + "\n");
+        sp.setSpan(new ForegroundColorSpan(color), 0, sp.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return sp;
     }
 
     private void scrollDown() {
