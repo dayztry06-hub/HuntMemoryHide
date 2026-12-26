@@ -206,9 +206,15 @@ public final class AttackProbeV6 {
             }
             List<String> hits = grepHints(content);
             if (hits.isEmpty()) {
-                log.warn("IBinder.dump(SurfaceFlinger) returned " + content.length() + " bytes of output",
+                log.warn("IBinder.dump(SurfaceFlinger) returned " + content.length() + " bytes of output: " +
+                                previewOneLine(content, 160),
                         "a non-privileged game UID should get NOTHING here — ANY output at all means DUMP " +
-                        "is reachable on this build/ROM, even though no protected window name showed up this run");
+                        "is reachable on this build/ROM, even though no protected window name showed up this run. " +
+                        "Read the preview above before assuming the worst: many AOSP dump() implementations " +
+                        "don't throw SecurityException on a denied caller, they write a one-line rejection " +
+                        "string (\"Permission Denial: can't dump ... from pid=... uid=...\") into the fd and " +
+                        "return normally — that's a boilerplate denial message, not real compositor state, " +
+                        "even though it technically counts as \"non-empty output\" here.");
             } else {
                 log.leakEx("SurfaceFlinger layer dump names our overlay: " + hits,
                         "the compositor's layer tree is a completely separate data structure from " +
@@ -610,6 +616,15 @@ public final class AttackProbeV6 {
             if (content.contains(w) && !hits.contains(w)) hits.add(w);
         }
         return hits;
+    }
+
+    /** Collapse a possibly-multiline capture into one printable, bounded-length
+     *  line for the log — so a WARN/LEAK detail shows the actual evidence
+     *  instead of just a byte count the reader has to take on faith. */
+    private static String previewOneLine(String content, int maxChars) {
+        String flat = content.trim().replace('\n', ' ').replace('\r', ' ');
+        if (flat.length() > maxChars) flat = flat.substring(0, maxChars) + "…";
+        return "\"" + flat + "\"";
     }
 
     private static String readWhole(File f) {
