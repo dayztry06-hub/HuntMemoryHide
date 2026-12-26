@@ -111,7 +111,19 @@ static void log_pass(JNIEnv *env, jobject logger, const char *msg) {
 }
 
 static bool cache_logger_methods(JNIEnv *env, jobject logger) {
-    if (g_mid_line && g_mid_leak && g_mid_pass) return true;
+    // Always re-resolve against the ACTUAL class of the object passed this
+    // call. Do not short-circuit on "already resolved once" — a jmethodID
+    // from GetMethodID(cls, ...) is only well-defined for cls or a subtype
+    // of it (JNI spec). v4's runAllNative and v6's runNativeV6 pass two
+    // DIFFERENT, unrelated anonymous classes (AttackProbeV3.V3Logger's own
+    // 3-method shape vs AttackProbeV6.V6Logger's wider 7-method shape).
+    // Caching once-ever and reusing across those two meant a methodID
+    // resolved as "line" on one class's vtable got CallVoidMethod'd against
+    // an instance of the other class, where that same vtable/imt slot
+    // resolves to a different method — observed in practice as line()
+    // calls landing as leak(), and leak() calls landing as info(). Re-
+    // resolving costs a few cheap JNI lookups per probe battery (this is
+    // user-triggered, not a hot loop), and that's the whole fix.
     jclass cls = env->GetObjectClass(logger);
     g_mid_line = env->GetMethodID(cls, "line", "(Ljava/lang/String;)V");
     g_mid_leak = env->GetMethodID(cls, "leak", "(Ljava/lang/String;)V");
@@ -473,12 +485,46 @@ static void probe_classloader_chain(JNIEnv *env, jobject logger, jobject thisObj
  * injected .so, etc.
  */
 
-static const char *kAllowlistSubstrings[] = {
-    "/apex/com.android.art/", "/apex/com.android.runtime/",
-    "/system/lib64/", "/system/lib/", "/vendor/lib64/", "/vendor/lib/",
-    "/system_ext/lib64/", "/system_ext/lib/", "/product/lib64/", "/product/lib/",
-    "linker64", "linker",
-    "libnative_probes.so",   // ourselves
+/*
+ * OS-governed roots: anything the dynamic linker maps from in here is part
+ * of the platform image, the APEX/Mainline module system, or this process's
+ * own first-party code — on a stock, un-rooted, un-injected process this is
+ * where EVERY mapped object lives. This had to be widened considerably
+ * after real Android 16 on-device data (Y700 Gen 3) showed 45/382 mapped
+ * objects flagged on the first pass, nearly all of them legitimate APEX
+ * modules (i18n, statsd, adbd, ART's own dalvik-cache .oat files) that a
+ * short per-library substring list never anticipated — APEX ships dozens
+ * of independently-updatable modules and enumerating each .so by name is a
+ * losing game against the next OS update. Allowlisting by root directory
+ * instead is both more correct and durable across updates.
+ */
+static const char *kAllowlistRoots[] = {
+    "/apex/",                 // every Mainline/APEX module (art, i18n, statsd, adbd, runtime, ...)
+    "/system/",                // base platform image
+    "/system_ext/",
+    "/vendor/",
+    "/product/",
+    "/data/misc/apexdata/",    // ART's dalvik-cache .oat/.odex compiled from APEX boot jars
+    nullptr
+};
+
+/* Exact (not prefix) matches for linker/pseudo-entries that dl_iterate_phdr
+ * reports with a real but non-path dlpi_name. */
+static const char *kAllowlistExact[] = {
+    "linker64", "linker", "[vdso]",
+    nullptr
+};
+
+/*
+ * Roots an app process has no legitimate reason to dlopen an ELF object
+ * from. This is the actual "something got injected" signal — a dropped
+ * .so, a Frida gadget, a module scoped wider than it should be. Checked
+ * first so a suspicious path under, say, /data/local/tmp never gets
+ * silently swallowed by a loose root match.
+ */
+static const char *kSuspiciousRoots[] = {
+    "/data/data/", "/data/user/", "/data/local/tmp/",
+    "/sdcard/", "/storage/", "/mnt/",
     nullptr
 };
 
@@ -490,17 +536,41 @@ struct ModuleScanCtx {
 static int module_scan_cb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
     auto *ctx = static_cast<ModuleScanCtx *>(data);
     ctx->total++;
+
     if (!info->dlpi_name || info->dlpi_name[0] == '\0') {
-        // Anonymous/path-less mapping (memfd, JIT blob, etc.) — always
-        // worth flagging; stock Bionic/ART modules all have real paths.
+        // Anonymous/path-less mapping (memfd, JIT blob, etc.) — dl_iterate_phdr
+        // only walks objects the dynamic linker actually loaded as ELF
+        // modules, so a legit one always has a name; one that doesn't is
+        // always worth flagging.
         ctx->unexpected.emplace_back("<anonymous/no-path mapping>");
         return 0;
     }
-    bool allowed = false;
-    for (int i = 0; kAllowlistSubstrings[i]; i++) {
-        if (strstr(info->dlpi_name, kAllowlistSubstrings[i])) { allowed = true; break; }
+
+    const char *name = info->dlpi_name;
+    // Our own library, loaded by its real on-disk path under /data/app/...,
+    // never matches a root below — allow it by suffix explicitly.
+    size_t len = strlen(name);
+    static const char *kSelf = "libnative_probes.so";
+    size_t selfLen = strlen(kSelf);
+    if (len >= selfLen && strcmp(name + (len - selfLen), kSelf) == 0) return 0;
+
+    for (int i = 0; kSuspiciousRoots[i]; i++) {
+        if (strncmp(name, kSuspiciousRoots[i], strlen(kSuspiciousRoots[i])) == 0) {
+            ctx->unexpected.emplace_back(name);
+            return 0;
+        }
     }
-    if (!allowed) ctx->unexpected.emplace_back(info->dlpi_name);
+    for (int i = 0; kAllowlistExact[i]; i++) {
+        if (strcmp(name, kAllowlistExact[i]) == 0) return 0;
+    }
+    for (int i = 0; kAllowlistRoots[i]; i++) {
+        if (strncmp(name, kAllowlistRoots[i], strlen(kAllowlistRoots[i])) == 0) return 0;
+    }
+    // Not under any known-OS root, not a known pseudo-entry, not a
+    // suspicious root either — still unrecognized, so flag it rather than
+    // silently passing it. Most real false positives are covered above;
+    // anything left here is genuinely worth a human look.
+    ctx->unexpected.emplace_back(name);
     return 0;
 }
 

@@ -58,6 +58,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.view.PixelCopy;
 import android.view.View;
@@ -76,6 +77,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public final class AttackProbeV6 {
 
@@ -131,9 +134,19 @@ public final class AttackProbeV6 {
         log.line("");
         log.line("--- Tier G: self-overlay integrity (is something drawn over US?) ---");
         if (marker != null) {
-            checkSelfIntegrityOnce(activity, marker, log);
+            // Blocking variant with a short timeout, NOT the plain async
+            // checkSelfIntegrityOnce the continuous monitor uses. PixelCopy's
+            // callback is posted to a Handler and can't run until whatever is
+            // currently executing on that Handler's thread yields — if that's
+            // the same thread driving this whole runAll() battery top to
+            // bottom, the callback queues up behind Tier H/V3/V4/V5 and its
+            // result prints AFTER "ATTACK PROBE DONE" instead of here. The
+            // blocking variant captures on its own background thread and
+            // waits for it, so the report reads top-to-bottom like every
+            // other tier.
+            checkSelfIntegrityOnceBlocking(activity, marker, log, 700L);
         } else {
-            log.info("[self-integrity] marker view not attached — see installMarker()");
+            log.info("[self-integrity/once] marker view not attached — see installMarker()");
         }
 
         log.line("");
@@ -386,9 +399,61 @@ public final class AttackProbeV6 {
      * OverlayCanary itself, whatever it's called, hidden from every other
      * probe in this file or not.
      */
+    /** Async variant — used by the continuous background monitor, where
+     *  the callback landing a beat later on the main Looper is fine (it's
+     *  on its own timer anyway, not interleaved into a one-shot report). */
     public static void checkSelfIntegrityOnce(Activity activity, MarkerView marker, V6Logger log) {
+        captureAndCompare(activity, marker, new Handler(Looper.getMainLooper()), "[self-integrity/watch]", log);
+    }
+
+    /**
+     * Blocking variant for the ONE-SHOT call inside runAll()'s Tier G.
+     * PixelCopy.request()'s callback is posted to whatever Handler/Looper
+     * you give it and can't run until that thread's current work yields —
+     * if that thread is the same one driving runAll() start to finish, the
+     * callback queues up behind Tier H/V3/V4/V5 and its result prints
+     * AFTER "ATTACK PROBE DONE" instead of in Tier G's slot. This variant
+     * captures on its own dedicated HandlerThread and blocks the caller
+     * (briefly, with a timeout) until that thread's callback actually
+     * fires, so the report reads top-to-bottom like every other tier.
+     */
+    public static void checkSelfIntegrityOnceBlocking(Activity activity, MarkerView marker, V6Logger log, long timeoutMs) {
         if (marker.getWidth() == 0 || marker.getHeight() == 0) {
-            log.info("[self-integrity] marker not laid out yet, skipping this cycle");
+            log.info("[self-integrity/once] marker not laid out yet, skipping this cycle");
+            return;
+        }
+        HandlerThread ht = new HandlerThread("OverlayCanary-PixelCopy-once");
+        ht.start();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            captureAndCompare(activity, marker, new Handler(ht.getLooper()), "[self-integrity/once]", log,
+                    latch);
+            boolean fired;
+            try {
+                fired = latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fired = false;
+            }
+            if (!fired) {
+                log.info("[self-integrity/once] PixelCopy did not complete within " + timeoutMs +
+                        "ms (compositor busy?) — result, if any, will land late in the log");
+            }
+        } finally {
+            ht.quitSafely();
+        }
+    }
+
+    private static void captureAndCompare(Activity activity, MarkerView marker, Handler callbackHandler,
+                                           String tag, V6Logger log) {
+        captureAndCompare(activity, marker, callbackHandler, tag, log, null);
+    }
+
+    private static void captureAndCompare(Activity activity, MarkerView marker, Handler callbackHandler,
+                                           String tag, V6Logger log, CountDownLatch doneLatch) {
+        if (marker.getWidth() == 0 || marker.getHeight() == 0) {
+            log.info(tag + " marker not laid out yet, skipping this cycle");
+            if (doneLatch != null) doneLatch.countDown();
             return;
         }
         final int[] loc = new int[2];
@@ -397,38 +462,42 @@ public final class AttackProbeV6 {
         final int winW = decor.getWidth();
         final int winH = decor.getHeight();
         if (winW <= 0 || winH <= 0) {
-            log.info("[self-integrity] window not laid out yet, skipping this cycle");
+            log.info(tag + " window not laid out yet, skipping this cycle");
+            if (doneLatch != null) doneLatch.countDown();
             return;
         }
 
         Bitmap bmp = Bitmap.createBitmap(winW, winH, Bitmap.Config.ARGB_8888);
-        Handler handler = new Handler(Looper.getMainLooper());
         PixelCopy.request(activity.getWindow(), bmp, copyResult -> {
-            if (copyResult != PixelCopy.SUCCESS) {
-                log.info("[self-integrity] PixelCopy failed, result=" + copyResult + " (will retry next cycle)");
-                return;
-            }
-            List<String> mismatches = new ArrayList<>();
-            for (int i = 0; i < MarkerView.COLORS.length; i++) {
-                int sx = loc[0] + i * MarkerView.BLOCK + MarkerView.BLOCK / 2;
-                int sy = loc[1] + MarkerView.BLOCK / 2;
-                if (sx < 0 || sy < 0 || sx >= bmp.getWidth() || sy >= bmp.getHeight()) continue;
-                int got = bmp.getPixel(sx, sy);
-                int want = MarkerView.COLORS[i];
-                if (!closeEnough(got, want, 10)) {
-                    mismatches.add(String.format(Locale.US, "block%d expected=#%06X got=#%06X",
-                            i, want & 0xFFFFFF, got & 0xFFFFFF));
+            try {
+                if (copyResult != PixelCopy.SUCCESS) {
+                    log.info(tag + " PixelCopy failed, result=" + copyResult + " (will retry next cycle)");
+                    return;
                 }
+                List<String> mismatches = new ArrayList<>();
+                for (int i = 0; i < MarkerView.COLORS.length; i++) {
+                    int sx = loc[0] + i * MarkerView.BLOCK + MarkerView.BLOCK / 2;
+                    int sy = loc[1] + MarkerView.BLOCK / 2;
+                    if (sx < 0 || sy < 0 || sx >= bmp.getWidth() || sy >= bmp.getHeight()) continue;
+                    int got = bmp.getPixel(sx, sy);
+                    int want = MarkerView.COLORS[i];
+                    if (!closeEnough(got, want, 10)) {
+                        mismatches.add(String.format(Locale.US, "block%d expected=#%06X got=#%06X",
+                                i, want & 0xFFFFFF, got & 0xFFFFFF));
+                    }
+                }
+                if (mismatches.isEmpty()) {
+                    log.passEx(tag + " marker strip pixel-exact in composited output",
+                            "nothing is drawing over OverlayCanary's own window right now");
+                } else {
+                    log.leakEx(tag + " composited pixels do not match what we drew: " + mismatches,
+                            "something else is being composited into OUR window's output that our own view " +
+                            "tree never drew — an overlay is sitting over this app right now");
+                }
+            } finally {
+                if (doneLatch != null) doneLatch.countDown();
             }
-            if (mismatches.isEmpty()) {
-                log.passEx("[self-integrity] marker strip pixel-exact in composited output",
-                        "nothing is drawing over OverlayCanary's own window right now");
-            } else {
-                log.leakEx("[self-integrity] composited pixels do not match what we drew: " + mismatches,
-                        "something else is being composited into OUR window's output that our own view " +
-                        "tree never drew — an overlay is sitting over this app right now");
-            }
-        }, handler);
+        }, callbackHandler);
     }
 
     /** Repeating, non-button-triggered monitor. Start from onResume, stop
