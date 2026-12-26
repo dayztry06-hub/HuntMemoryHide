@@ -18,6 +18,10 @@
  *   N7  (v6) dl_iterate_phdr generic module-anomaly scan — name-agnostic
  *       counterpart to N3; flags ANY unexpected mapped object, not just
  *       ones already on the hardcoded token list
+ *   N8  (v6) self-tamper: TracerPid read + inline-hook self-baseline on a
+ *       few commonly-hooked libc symbols — is OverlayCanary ITSELF being
+ *       watched or patched, as opposed to N1-N7's "can an ACE see our
+ *       hidden apps"
  *
  * Author: dayztry
  */
@@ -30,6 +34,7 @@
 #include <link.h>
 #include <vector>
 #include <string>
+#include <dlfcn.h>
 
 #define LOG_TAG "NativeProbeV4"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -612,6 +617,149 @@ static void probe_module_list_anomaly(JNIEnv *env, jobject logger) {
     }
 }
 
+/* =============== Probe N8: self-tamper detection (is OverlayCanary ITSELF *
+ * being watched or patched?) =============================================
+ *
+ * N1-N7 all ask the same question: "can an ACE/root-detector see our
+ * hidden apps". N8 asks a different one: is something interfering with
+ * OverlayCanary's OWN process right now. This is genuinely native-only —
+ * neither half has a public Java API:
+ *
+ *   N8a - TracerPid: read directly from /proc/self/status with the SAME
+ *         raw syscalls N1-N3 use (not libc fopen/fgets), so a libc-level
+ *         hook on file I/O can't hide this either. TracerPid != 0 means
+ *         something (gdbserver, a debugger, strace, or a ptrace-based hook
+ *         framework) is currently attached to this process as a tracer.
+ *
+ *   N8b - inline-hook self-baseline: at the moment libnative_probes.so is
+ *         loaded (__attribute__((constructor)), the earliest point we can
+ *         act from), snapshot the first bytes of a few commonly-hooked
+ *         libc entry points. Any later call that finds those bytes
+ *         CHANGED proves something patched live code after our baseline —
+ *         unambiguous, no opcode/BTI-pattern guessing required.
+ *         Honest limit, stated plainly: a hook already installed BEFORE
+ *         our .so loaded is baked into the baseline and invisible to this
+ *         check. It only catches hooks installed AFTER us, not before —
+ *         same blind spot every self-baseline technique has.
+ *
+ * What a .so does NOT buy you: more access past Android's Binder
+ * permission model. SurfaceFlinger/PackageManager/etc. Binder calls are
+ * permission-checked SERVER-SIDE by calling UID. Forming the identical
+ * call from C++ via dlopen(libgui.so)/dlopen(libbinder.so) instead of Java
+ * reflection hits the exact same check and the exact same denial — the
+ * service doesn't know or care what language or binary placed the call.
+ */
+
+static void probe_tracer_pid(JNIEnv *env, jobject logger) {
+    long fd = raw_openat(AT_FDCWD, "/proc/self/status", O_RDONLY, 0);
+    if (fd < 0) {
+        log_line(env, logger, "  [native] /proc/self/status raw openat failed (unusual)");
+        return;
+    }
+    char buf[4096];
+    long total = 0, n;
+    while (total < (long) sizeof(buf) - 1 &&
+           (n = raw_read((int) fd, buf + total, sizeof(buf) - 1 - total)) > 0) {
+        total += n;
+    }
+    raw_close((int) fd);
+    buf[total > 0 ? total : 0] = 0;
+
+    const char *p = strstr(buf, "TracerPid:");
+    if (!p) {
+        log_line(env, logger, "  [native] TracerPid field not found in /proc/self/status (unusual)");
+        return;
+    }
+    p += strlen("TracerPid:");
+    while (*p == ' ' || *p == '\t') p++;
+    int tracerPid = atoi(p);
+
+    char msg[192];
+    if (tracerPid == 0) {
+        snprintf(msg, sizeof(msg),
+                 "[native] TracerPid=0 — nothing is ptracing this process right now");
+        log_pass(env, logger, msg);
+    } else {
+        snprintf(msg, sizeof(msg),
+                 "[native] TracerPid=%d — something is attached to OverlayCanary as a ptrace "
+                 "tracer (debugger, gdbserver, strace, or a ptrace-based hook/injection framework)",
+                 tracerPid);
+        log_leak(env, logger, msg);
+    }
+}
+
+struct HookWatch {
+    const char *name;
+    void *addr;
+    unsigned char baseline[16];
+    bool have_baseline;
+};
+
+// A handful of libc entry points real hooking frameworks commonly target
+// (file I/O for root/path-hiding, string search for token-hiding). Kept
+// short and specific on purpose — each one needs a correct baseline at
+// load time, and a longer list is just more that can go stale, not more
+// signal.
+static HookWatch g_hookWatch[] = {
+    {"open",   nullptr, {0}, false},
+    {"openat", nullptr, {0}, false},
+    {"read",   nullptr, {0}, false},
+    {"strstr", nullptr, {0}, false},
+};
+static const int kHookWatchCount = (int) (sizeof(g_hookWatch) / sizeof(g_hookWatch[0]));
+
+static void hookwatch_init() {
+    for (int i = 0; i < kHookWatchCount; i++) {
+        void *addr = dlsym(RTLD_DEFAULT, g_hookWatch[i].name);
+        g_hookWatch[i].addr = addr;
+        if (addr) {
+            memcpy(g_hookWatch[i].baseline, addr, sizeof(g_hookWatch[i].baseline));
+            g_hookWatch[i].have_baseline = true;
+        }
+    }
+}
+
+// Runs automatically the moment System.loadLibrary("native_probes")
+// dlopen's this .so — the earliest point available to us, so the baseline
+// above is taken before as much of the process's lifetime as possible.
+__attribute__((constructor))
+static void native_probes_on_load() {
+    hookwatch_init();
+}
+
+static void probe_inline_hook_baseline(JNIEnv *env, jobject logger) {
+    int watched = 0, changed = 0;
+    std::string detail;
+    for (int i = 0; i < kHookWatchCount; i++) {
+        if (!g_hookWatch[i].have_baseline) continue;
+        watched++;
+        unsigned char now[16];
+        memcpy(now, g_hookWatch[i].addr, sizeof(now));
+        if (memcmp(now, g_hookWatch[i].baseline, sizeof(now)) != 0) {
+            changed++;
+            if (!detail.empty()) detail += ", ";
+            detail += g_hookWatch[i].name;
+        }
+    }
+    char msg[256];
+    if (watched == 0) {
+        log_line(env, logger, "  [native] inline-hook baseline: dlsym resolved none of the watched symbols (unusual)");
+        return;
+    }
+    if (changed == 0) {
+        snprintf(msg, sizeof(msg),
+                 "[native] inline-hook baseline (%d libc symbols watched) — bytes unchanged since our own load",
+                 watched);
+        log_pass(env, logger, msg);
+    } else {
+        snprintf(msg, sizeof(msg),
+                 "[native] inline-hook baseline — %d/%d watched symbol(s) changed since our own load: %s "
+                 "(caveat: only catches a hook installed AFTER we loaded, not before)",
+                 changed, watched, detail.c_str());
+        log_leak(env, logger, msg);
+    }
+}
+
 /* =============== JNI entry (v6) =============== */
 
 extern "C" JNIEXPORT void JNICALL
@@ -628,6 +776,11 @@ Java_com_dayztry_windowspy_AttackProbeV6_runNativeV6(
     log_line(env, logger, "");
     log_line(env, logger, "--- Native generic module-anomaly scan (dl_iterate_phdr) ---");
     probe_module_list_anomaly(env, logger);
+
+    log_line(env, logger, "");
+    log_line(env, logger, "--- Native anti-tamper: is OverlayCanary itself being watched/patched? ---");
+    probe_tracer_pid(env, logger);
+    probe_inline_hook_baseline(env, logger);
 }
 
 /* =============== JNI entry (v4) =============== */
