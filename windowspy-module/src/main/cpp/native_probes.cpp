@@ -505,6 +505,17 @@ static const char *kAllowlistRoots[] = {
     "/vendor/",
     "/product/",
     "/data/misc/apexdata/",    // ART's dalvik-cache .oat/.odex compiled from APEX boot jars
+    "/data/app/",              // installd/PackageManager-staged APKs and their own compiled
+                               // odex/vdex/art artifacts (e.g. our own base.odex under
+                               // /data/app/~~<hash>/<pkg>-<hash>/oat/<abi>/base.odex) — this
+                               // tree is written only by the system install process, not by
+                               // an app itself, so it's OS-governed the same way /system or
+                               // /vendor is, not a place an attacker can simply drop a file.
+                               // A foreign package's injected .so would still have to be
+                               // actually mapped into THIS process to show up here at all,
+                               // and the realistic injection paths (anon/memfd, /data/data,
+                               // /data/local/tmp, /sdcard) are covered by the suspicious-root
+                               // check below, which runs BEFORE this allowlist.
     nullptr
 };
 
