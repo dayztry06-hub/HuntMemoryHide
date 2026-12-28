@@ -7,37 +7,32 @@ import java.util.Set;
 /**
  * InstallerGuard hide list.
  *
- * Rebuilt from your own HMA-OSS "Select apps" screenshots, checked state
- * read directly off the package name shown under each app, not guessed.
- * Two apps that were checked in those screenshots are deliberately left
- * OUT, on your own correction: Duck Detector (com.eltavine.duckdetector)
- * and Native Detector (com.reveny.nativecheck). Both are prober/detector
- * apps themselves, same reasoning as last time — if either one runs its
- * own existence check against its own package as a positive control, this
- * list must not be the thing that makes that check come back "missing."
- *
- * Not carried over from the previous version, because they weren't
- * confirmed in these screenshots: com.k2tap.master, com.yervant.huntmem.alt,
- * just.yervant.kpmmanager. Not dropped on purpose, just unconfirmed right
- * now — say if any of those still need to be on here and they go back in.
+ * Rebuilt again from fresh HMA-OSS "Select apps" screenshots. MT Manager
+ * (bin.mt.plus.canary) is gone, uninstalled, no longer listed at all.
+ * Replaced in your actual checked set by Material Files
+ * (me.zhanghai.android.files), your new file/root manager. InstallerGuard's
+ * own package (com.yervant.installerguard) is now in here too, same reason
+ * HuntMemoryHide hides itself. Duck Detector and Native Detector are not in
+ * this screenshot batch at all, so they're not here either, same as before.
  */
 public final class Config {
 
     private Config() {}
 
     public static final String[] HIDE_PACKAGES = {
-        "org.telegram.messenger",   // Telegram
-        "com.termux",               // Termux
-        "com.gtm.vpointer",         // vPointer
-        "org.frknkrc44.hma_oss",    // HMA-OSS
-        "com.yervant.huntmem",      // Hunt Memory
+        "org.frknkrc44.hma_oss",      // HMA-OSS
+        "com.yervant.huntmem",        // Hunt Memory
         "com.yervant.huntmemoryhide", // HuntMemory Hide
-        "me.weishu.kernelsu",       // KernelSU
-        "yervant.kpm.manager",      // KPM-Manager
-        "bin.mt.plus.canary",       // MT Manager
-        "com.dayztry.windowspy",    // OverlayCanary
-        "ch.protonvpn.android",     // Proton VPN
-        "com.rk.taskmanager",       // TaskManager
+        "com.yervant.installerguard", // InstallerGuard (this module itself)
+        "me.weishu.kernelsu",         // KernelSU
+        "yervant.kpm.manager",        // KPM-Manager
+        "me.zhanghai.android.files",  // Material Files
+        "com.dayztry.windowspy",      // OverlayCanary
+        "ch.protonvpn.android",       // Proton VPN
+        "com.rk.taskmanager",         // TaskManager
+        "org.telegram.messenger",     // Telegram
+        "com.termux",                 // Termux
+        "com.gtm.vpointer",           // vPointer
     };
 
     private static final Set<String> HIDE_SET =
