@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Scope is intentionally system_server only.
+      The module never injects into game or app processes — the one method
+      it hooks (PackageInstallerSession.validateApkInstallLocked) only
+      exists inside system_server.
+    -->
+    <string-array name="xposedscope">
+        <item>android</item>
+    </string-array>
+</resources>

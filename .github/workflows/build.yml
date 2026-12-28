@@ -38,6 +38,9 @@ jobs:
       - name: Build OverlayCanary test APK
         run: gradle :windowspy-module:assembleRelease --no-daemon --stacktrace
 
+      - name: Build InstallerGuard APK
+        run: gradle :installerguard-module:assembleRelease --no-daemon --stacktrace
+
       - name: Collect signed APKs as release artifacts
         run: |
           set -e
@@ -60,6 +63,13 @@ jobs:
             exit 1
           fi
           cp "$CANARY_APK" "dist/OverlayCanary-${VERSION}.apk"
+
+          GUARD_APK=$(find installerguard-module/build/outputs -name "*.apk" | head -1)
+          if [ -z "$GUARD_APK" ]; then
+            echo "ERROR: No InstallerGuard APK found"
+            exit 1
+          fi
+          cp "$GUARD_APK" "dist/InstallerGuard-${VERSION}.apk"
 
           echo "=== dist ==="
           ls -la dist/

@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.yervant.installerguard'
+    compileSdk 36   // Android 16 (Baklava)
+
+    defaultConfig {
+        applicationId "com.yervant.installerguard"
+        minSdk 28
+        targetSdk 36
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    // AGP auto-generates a debug keystore. Reusing it for release means the
+    // APK ships with a valid v2/v3 signature (Android 11+ installs require
+    // this). For a "real" release key, replace signingConfigs.debug with
+    // your own signingConfig.
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    compileOnly 'de.robv.android.xposed:api:82'
+}
