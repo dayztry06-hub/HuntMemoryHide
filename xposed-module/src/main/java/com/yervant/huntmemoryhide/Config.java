@@ -41,18 +41,18 @@ public final class Config {
     // ==================================================================
 
     public static final String[] GAME_PACKAGES = {
-        "com.tencent.ig",                       // PUBG Mobile (global)
-        "com.pubg.krmobile",                    // PUBG Mobile KR
-        "com.rekoo.pubgm",                      // PUBG Mobile VN
-        "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",
-        "com.tencent.rmcn",                     // Rust
-        "com.proximabeta.mf.uamo",              // Arena Breakout
-        "com.garena.game.kgtw",                 // Honor of Kings TW
-        "com.riotgames.league.wildrifttw",      // Wild Rift TW
-        "com.activision.callofduty.shooter",    // CoDM
-        "com.mobile.legends",                   // MLBB
-        "com.dayztry.windowspy",                // OverlayCanary test APK
-        "com.eltavine.duckdetector",
+        "com.tencent.ig",                                   // PUBG Mobile (global)
+        "com.tencent.rmos",                                 // Rust Mobile
+        "com.proxima.dfm",                                  // Delta Force (global)
+        "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter", // Rainbow Six Mobile
+        "com.tencent.rmcn",                                 // Lost Control Evolution (CN)
+        "com.proximabeta.mf.uamo",                          // Arena Breakout
+        "com.epicgames.fortnite",                           // Fortnite
+        "com.scdetector.app",                               // Honeypot Detector
+        "com.activision.callofduty.shooter",               // CoD Mobile
+        "com.chunqiunativecheck",                          // Chunqiu Native Check
+        "com.dayztry.windowspy",                           // OverlayCanary test APK
+        "com.eltavine.duckdetector",                        // Duck Detector
     };
 
     // ==================================================================
